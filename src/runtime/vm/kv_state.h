@@ -330,6 +330,28 @@ class RNNStateObj : public KVStateObj {
   virtual void Set(int64_t layer_id, int64_t state_id, Tensor data) = 0;
 
   /*!
+   * \brief Set per-position State data for the specified sequence (history mode).
+   * Used by speculative-decoding verify on hybrid models so that a partial accept
+   * can roll back the recurrent state to any intermediate position. The data tensor
+   * must include an extra inner sequence dimension: shape `(batch, seq_len, *state_size)`.
+   * Each `data[i, t, ...]` is written to history slot `(history_slot_id + 1 + t) % max_history`.
+   * Caller must ensure `max_history >= seq_len + 1`.
+   * \param layer_id The model layer where the state is set.
+   * \param state_id The state id within the layer.
+   * \param data The per-position data, with extra seq_len dim.
+   */
+  virtual void SetWithHistory(int64_t layer_id, int64_t state_id, Tensor data) = 0;
+
+  /*!
+   * \brief Toggle whether the *next* EndForward should treat appends as history-bearing
+   * (advance `available_history_num` by `seq_length` instead of capping it at 0 for
+   * multi-token appends). Only meaningful when the forward in question writes state via
+   * SetWithHistory. The flag is consumed by the next BeginForward, so callers must
+   * set it before BeginForward and reset it after EndForward.
+   */
+  virtual void SetUseHistoryMode(bool use_history) = 0;
+
+  /*!
    * \brief Fetch the compact rnn state data of the given sequence.
    * \param layer_id The model layer where the state is set.
    * \param state_id The state id within the layer.

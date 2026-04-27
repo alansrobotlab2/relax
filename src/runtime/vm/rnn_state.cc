@@ -152,15 +152,30 @@ class RNNStateImpObj : public RNNStateObj {
    * different function for each state data.
    */
   ffi::Array<ffi::Function> f_sets_;
+  /*!
+   * \brief Per-state per-position scatter-set functions (history mode).
+   * Same signature as `f_sets_` but `data` carries an extra inner seq_len dim:
+   * shape `(batch, seq_len, *state_size)`. The kernel writes `data[i, t, ...]`
+   * to `(seq_slot_ids[i], (history_slot_ids[i] + 1 + t) mod max_history, ...)`.
+   * May be empty if the model never uses SetWithHistory.
+   */
+  ffi::Array<ffi::Function> f_sets_with_history_;
+
+  /*! \brief Whether the *next* BeginForward should be treated as history-bearing. */
+  bool next_use_history_mode_ = false;
+  /*! \brief Whether the *current* in-flight forward is history-bearing.
+   *  Snapshot of `next_use_history_mode_` at BeginForward, consumed at EndForward. */
+  bool cur_use_history_mode_ = false;
 
  public:
   /*! \brief Constructor. Take the cache configuration and initialize the Tensors. */
-  explicit RNNStateImpObj(int64_t num_layers,                //
-                          int64_t reserved_num_seqs,         //
-                          int64_t max_history,               //
-                          DLDevice device,                   //
-                          ffi::Array<ffi::Function> f_gets,  //
-                          ffi::Array<ffi::Function> f_sets,  //
+  explicit RNNStateImpObj(int64_t num_layers,                              //
+                          int64_t reserved_num_seqs,                       //
+                          int64_t max_history,                             //
+                          DLDevice device,                                 //
+                          ffi::Array<ffi::Function> f_gets,                //
+                          ffi::Array<ffi::Function> f_sets,                //
+                          ffi::Array<ffi::Function> f_sets_with_history,  //
                           ffi::Array<Tensor> init_layer_value)
       : num_layers_(num_layers),
         reserved_num_seqs_(reserved_num_seqs),
@@ -168,7 +183,8 @@ class RNNStateImpObj : public RNNStateObj {
         max_history_(max_history),
         init_layer_value_(init_layer_value),
         f_gets_(std::move(f_gets)),
-        f_sets_(std::move(f_sets)) {
+        f_sets_(std::move(f_sets)),
+        f_sets_with_history_(std::move(f_sets_with_history)) {
     // Allocate the storage for the space state models.
     storages_.reserve(num_layers_);
     for (int64_t layer_id = 0; layer_id < num_layers_; ++layer_id) {
@@ -228,6 +244,10 @@ class RNNStateImpObj : public RNNStateObj {
     cur_batch_size_ = seq_ids.size();
     cur_append_lengths_ = append_lengths;
     cur_seq_ids_ = seq_ids;
+    // Latch the history-mode flag for this round. Reset the next-round flag so the
+    // caller has to re-arm before another history-bearing forward.
+    cur_use_history_mode_ = next_use_history_mode_;
+    next_use_history_mode_ = false;
 
     if (dirty_aux_data_device_) {
       SyncAuxArrayToDevice();
@@ -242,21 +262,35 @@ class RNNStateImpObj : public RNNStateObj {
       TVM_FFI_ICHECK(it != seq_map_.end())
           << "The sequence \"" << seq_id << "\" cannot be found in the space state storage.";
       it->second.seq_length += seq_length;
-      if (seq_length > 1) {
+      if (cur_use_history_mode_) {
+        // Per-position state was scattered to slots [H+1..H+seq_length] by SetWithHistory.
+        // The "current" slot is now (H + seq_length) mod max_history; up to seq_length-1
+        // intermediate states are reachable via PopN (capped by max_history - 1).
+        it->second.available_history_num = std::min(
+            it->second.available_history_num + seq_length, max_history_ - 1);
+        it->second.history_slot_id =
+            (it->second.history_slot_id + seq_length) % max_history_;
+      } else if (seq_length > 1) {
         // We cannot rollback the prefill input
         it->second.available_history_num = 0;
+        it->second.history_slot_id = (it->second.history_slot_id + 1) % max_history_;
       } else {
         it->second.available_history_num =
             std::min(it->second.available_history_num + 1, max_history_ - 1);
+        it->second.history_slot_id = (it->second.history_slot_id + 1) % max_history_;
       }
-      it->second.history_slot_id = (it->second.history_slot_id + 1) % max_history_;
     }
+    cur_use_history_mode_ = false;
     // TODO(Siyuan): We need to update history_slot_id_device_ (on device) as well.
     // There are two ways to do this:
     // 1. Update history_slot_id_device_ on device directly through a explicit kernel
     // 2. Update history_slot_id on host and then sync to device.
     // We choose the second way for now for convenience. But the first way is more efficient.
     dirty_aux_data_device_ = true;
+  }
+
+  void SetUseHistoryMode(bool use_history) final {
+    next_use_history_mode_ = use_history;
   }
 
   void Get(int64_t layer_id, int64_t state_id, Tensor o_data) final {
@@ -284,6 +318,21 @@ class RNNStateImpObj : public RNNStateObj {
 
     Tensor state = storages_[layer_id][state_id];
     f_sets_[state_id](state, seq_slot_ids_view_, history_slot_ids_view_, data);
+  }
+
+  void SetWithHistory(int64_t layer_id, int64_t state_id, Tensor data) final {
+    TVM_FFI_ICHECK(!dirty_aux_data_device_)
+        << "The auxiliary arrays are not synchronized to device. Please call "
+           "`BeginForward` to synchronize before calling `SetWithHistory`.";
+    TVM_FFI_ICHECK(cur_batch_size_ == static_cast<int64_t>(cur_seq_ids_.size()))
+        << "The batch size is not consistent with the number of sequence ids.";
+    TVM_FFI_ICHECK_GT(cur_batch_size_, 0) << "The curent batch size should be greater than 0.";
+    TVM_FFI_ICHECK_GT(f_sets_with_history_.size(), 0)
+        << "RNNState was constructed without f_sets_with_history; SetWithHistory unsupported.";
+    TVM_FFI_ICHECK_LT(state_id, static_cast<int64_t>(f_sets_with_history_.size()));
+
+    Tensor state = storages_[layer_id][state_id];
+    f_sets_with_history_[state_id](state, seq_slot_ids_view_, history_slot_ids_view_, data);
   }
 
   Tensor DebugGet(int64_t layer_id, int64_t state_id, int64_t seq_id) {
@@ -500,36 +549,53 @@ class RNNStateImpObj : public RNNStateObj {
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;
-  refl::GlobalDef().def("vm.builtin.rnn_state_create", [](int64_t num_layers,                //
-                                                          int64_t reserved_num_seqs,         //
-                                                          int64_t max_history,               //
-                                                          ffi::Array<ffi::Function> f_gets,  //
-                                                          ffi::Array<ffi::Function> f_sets,  //
-                                                          ffi::Array<Tensor> init_layer_value) {
-    TVM_FFI_ICHECK_GT(num_layers, 0) << "The number of layers should be greater than 0.";
-    TVM_FFI_ICHECK_GT(reserved_num_seqs, 0)
-        << "The number of reserved sequences should be greater than 0.";
-    TVM_FFI_ICHECK_GE(max_history, 0)
-        << "The maximum history length should be greater or equal than 0.";
-    TVM_FFI_ICHECK_GT(init_layer_value.size(), 0)
-        << "The number of states per layer should be greater than 0.";
-    Device device = init_layer_value[0]->device;
-    for (const Tensor& state : init_layer_value) {
-      TVM_FFI_ICHECK(state->device.device_type == device.device_type &&
-                     state->device.device_id == device.device_id)
-          << "The device type of all states should be the same.";
-    }
-    TVM_FFI_ICHECK_EQ(f_gets.size(), init_layer_value.size())
-        << "The number of state getters should be the same as the number of states per layer, "
-        << "but got " << f_gets.size() << " and " << init_layer_value.size() << " respectively.";
-    TVM_FFI_ICHECK_EQ(f_sets.size(), init_layer_value.size())
-        << "The number of state setters should be the same as the number of states per layer, "
-        << "but got " << f_sets.size() << " and " << init_layer_value.size() << " respectively.";
-    ObjectPtr<RNNStateImpObj> n =
-        ffi::make_object<RNNStateImpObj>(num_layers, reserved_num_seqs, max_history, device,
-                                         std::move(f_gets), std::move(f_sets), init_layer_value);
-    return RNNState(std::move(n));
-  });
+  refl::GlobalDef().def_packed(
+      "vm.builtin.rnn_state_create",
+      [](ffi::PackedArgs args, ffi::Any* rv) {
+        // Accept both legacy (6 args, no f_sets_with_history) and history-aware (7 args).
+        TVM_FFI_ICHECK(args.size() == 6 || args.size() == 7)
+            << "vm.builtin.rnn_state_create accepts 6 or 7 arguments, got " << args.size();
+        int64_t num_layers = args[0].cast<int64_t>();
+        int64_t reserved_num_seqs = args[1].cast<int64_t>();
+        int64_t max_history = args[2].cast<int64_t>();
+        ffi::Array<ffi::Function> f_gets = args[3].cast<ffi::Array<ffi::Function>>();
+        ffi::Array<ffi::Function> f_sets = args[4].cast<ffi::Array<ffi::Function>>();
+        ffi::Array<ffi::Function> f_sets_with_history;
+        ffi::Array<Tensor> init_layer_value;
+        if (args.size() == 7) {
+          f_sets_with_history = args[5].cast<ffi::Array<ffi::Function>>();
+          init_layer_value = args[6].cast<ffi::Array<Tensor>>();
+        } else {
+          init_layer_value = args[5].cast<ffi::Array<Tensor>>();
+        }
+        TVM_FFI_ICHECK_GT(num_layers, 0) << "The number of layers should be greater than 0.";
+        TVM_FFI_ICHECK_GT(reserved_num_seqs, 0)
+            << "The number of reserved sequences should be greater than 0.";
+        TVM_FFI_ICHECK_GE(max_history, 0)
+            << "The maximum history length should be greater or equal than 0.";
+        TVM_FFI_ICHECK_GT(init_layer_value.size(), 0)
+            << "The number of states per layer should be greater than 0.";
+        Device device = init_layer_value[0]->device;
+        for (const Tensor& state : init_layer_value) {
+          TVM_FFI_ICHECK(state->device.device_type == device.device_type &&
+                         state->device.device_id == device.device_id)
+              << "The device type of all states should be the same.";
+        }
+        TVM_FFI_ICHECK_EQ(f_gets.size(), init_layer_value.size())
+            << "The number of state getters should be the same as the number of states per layer, "
+            << "but got " << f_gets.size() << " and " << init_layer_value.size() << " respectively.";
+        TVM_FFI_ICHECK_EQ(f_sets.size(), init_layer_value.size())
+            << "The number of state setters should be the same as the number of states per layer, "
+            << "but got " << f_sets.size() << " and " << init_layer_value.size() << " respectively.";
+        if (f_sets_with_history.size() != 0) {
+          TVM_FFI_ICHECK_EQ(f_sets_with_history.size(), init_layer_value.size())
+              << "f_sets_with_history must be either empty or sized to match init_layer_value.";
+        }
+        ObjectPtr<RNNStateImpObj> n = ffi::make_object<RNNStateImpObj>(
+            num_layers, reserved_num_seqs, max_history, device, std::move(f_gets),
+            std::move(f_sets), std::move(f_sets_with_history), init_layer_value);
+        *rv = RNNState(std::move(n));
+      });
   refl::GlobalDef().def(
       "vm.builtin.rnn_state_rollback_verify_append",
       [](RNNState rnn_state, int64_t seq_id, int64_t append_length) {

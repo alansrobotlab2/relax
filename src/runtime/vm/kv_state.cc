@@ -118,6 +118,13 @@ TVM_FFI_STATIC_INIT_BLOCK() {
              state->Set(layer_id, state_id, data);
              return state;
            })
+      .def("vm.builtin.rnn_state_set_with_history",
+           [](RNNState state, int64_t layer_id, int64_t state_id, Tensor data) {
+             state->SetWithHistory(layer_id, state_id, data);
+             return state;
+           })
+      .def_method("vm.builtin.rnn_state_set_use_history_mode",
+                  &RNNStateObj::SetUseHistoryMode)
       .def_method("vm.builtin.rnn_state_debug_get", &RNNStateObj::DebugGet);
 }
 
