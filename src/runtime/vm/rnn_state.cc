@@ -374,6 +374,38 @@ class RNNStateImpObj : public RNNStateObj {
     dirty_aux_data_device_ = true;
   }
 
+  /*!
+   * \brief Roll back a single multi-token append (e.g., a speculative-decoding verify step).
+   *
+   * After a multi-token EndForward (`seq_length > 1`), `available_history_num` is set to 0
+   * because intermediate states inside the multi-token append are not retained in the circular
+   * history buffer. However, the *previous* history slot still holds the pre-append state (the
+   * `set` kernel writes to `(history_slot_id + 1) % max_history`, leaving slot `history_slot_id`
+   * untouched). This API exposes that single-step rollback for the verify-then-partial-accept
+   * case in spec decode: it decrements `history_slot_id` by 1, undoes the `seq_length` advance
+   * for the rolled-back append, and leaves `available_history_num` at 0 (chained rollback is
+   * not supported because slots before the previous one may hold stale state).
+   *
+   * \param seq_id The sequence id whose last multi-token append is to be rolled back.
+   * \param append_length The seq_length amount that was appended in the call being rolled back.
+   */
+  void RollbackVerifyAppend(int64_t seq_id, int64_t append_length) {
+    auto it = seq_map_.find(seq_id);
+    TVM_FFI_ICHECK(it != seq_map_.end())
+        << "The sequence \"" << seq_id << "\" cannot be found in space state.";
+    TVM_FFI_ICHECK_GE(append_length, 1)
+        << "RollbackVerifyAppend expects append_length >= 1, got " << append_length;
+    TVM_FFI_ICHECK_GE(it->second.seq_length, append_length)
+        << "Cannot roll back " << append_length << " tokens from a sequence of length "
+        << it->second.seq_length;
+
+    it->second.seq_length -= append_length;
+    it->second.history_slot_id =
+        (it->second.history_slot_id - 1 + max_history_) % max_history_;
+    it->second.available_history_num = 0;
+    dirty_aux_data_device_ = true;
+  }
+
  private:
   /*! \brief Get a new free block and return its index. */
   int32_t GetFreeSlot() {
@@ -498,6 +530,12 @@ TVM_FFI_STATIC_INIT_BLOCK() {
                                          std::move(f_gets), std::move(f_sets), init_layer_value);
     return RNNState(std::move(n));
   });
+  refl::GlobalDef().def(
+      "vm.builtin.rnn_state_rollback_verify_append",
+      [](RNNState rnn_state, int64_t seq_id, int64_t append_length) {
+        auto* impl = static_cast<RNNStateImpObj*>(rnn_state.operator->());
+        impl->RollbackVerifyAppend(seq_id, append_length);
+      });
 }
 
 }  // namespace vm
