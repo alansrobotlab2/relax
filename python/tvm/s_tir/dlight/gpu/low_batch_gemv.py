@@ -519,6 +519,18 @@ class LowBatchGEMV(GPUScheduleRule):
                     TS, TR = 4, 64
                 else:
                     TS, TR = 16, 32
+            # sm_87 (Orin AGX): override the len_s>len_r branch.
+            # Default TS=4,TR=64 produces 4× more CTAs (e.g. N=8192 →
+            # 1024 CTAs ≈ 16 waves on Orin's 64 active CTAs). TS=16,TR=32
+            # cuts CTA count to 256 (≈4 waves) without hurting per-thread work.
+            # Microbench (Orin): GDN in_proj_qkv (N=8192,K=2048) 95→81 µs (-15%);
+            # shared_expert_down (N=2048,K=512) 12→9 µs (-25%); no regression
+            # on len_s≤len_r shapes (already use TS=16,TR=32).
+            if (
+                isinstance(len_s, int) and len_s > len_r
+                and str(target.attrs.get("arch", "")) == "sm_87"
+            ):
+                TS, TR = 16, 32
         elif target.kind.name == "metal":
             VEC_C = 4
             LOAD_V_SHARED = False

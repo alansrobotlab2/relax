@@ -397,8 +397,27 @@ class GEMV(GPUScheduleRule):
             else:
                 TR //= 2
 
+        # sm_87 (Orin AGX): 16 SMs × ~4 blocks = 64 active CTAs.
+        # The MoE GEMV path (`moe_dequantize_gemv`) has an outer
+        # `blockIdx.y = experts_per_tok` (=8 at decode top-k=8) thread binding
+        # that's invisible to dlight here, so total CTAs at runtime is
+        # 8 × bx_inner. Default (TS=16, TR=32, TILE_S=1) gives 8 × 128 = 1024
+        # CTAs for len_s=2048 — 16 waves on Orin.
+        # Switch to TS=32, TR=16, TILE_S=2: 8 × 32 = 256 CTAs (4 waves).
+        # Microbench (Orin sm_87): MoE down 52 → 35 µs (-33%), MoE gate_up
+        # 66 → 63 µs (-6%). Triggered only for static-shape inner reductions
+        # on sm_87 — dynamic-shape GEMVs go through LowBatchGEMV unaffected.
+        sm87_static = (
+            target.kind.name == "cuda"
+            and isinstance(len_S, int)
+            and isinstance(len_r, int)
+            and str(target.attrs.get("arch", "")) == "sm_87"
+        )
+        if sm87_static:
+            TS, TR = 32, 16
+
         TILE_S, TILE_R = (
-            1,
+            2 if sm87_static else 1,
             (
                 len_c
                 if len_c > 1
