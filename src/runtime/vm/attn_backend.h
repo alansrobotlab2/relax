@@ -88,11 +88,14 @@ class PagedPrefillFunc : public AttnBackendFunc {
                             AttnBackendKind backend_kind)
       : AttnBackendFunc(std::move(attn_func), attn_kind, backend_kind) {}
 
-  virtual void MHA(int depth, Tensor q, Tensor qo_indptr, Tensor pages, Tensor page_indptr,
-                   Tensor page_indices, Tensor length_info, Tensor q_rope_position,
-                   Tensor k_rope_pos_offset, bool causal, RoPEMode rope_mode, double rotary_scale,
-                   double rotary_theta, double sm_scale, Tensor attn_output, Tensor attn_lse,
-                   TVMStreamHandle compute_stream) {
+  // Phase 6: ``scales`` carries the per-(page, K-or-V, head, slot) fp32 scale
+  // tensor that the int8 KV path uses for dequant on read. For non-int8 KV it
+  // is allocated by the runtime but ignored by the kernel.
+  virtual void MHA(int depth, Tensor q, Tensor qo_indptr, Tensor pages, Tensor scales,
+                   Tensor page_indptr, Tensor page_indices, Tensor length_info,
+                   Tensor q_rope_position, Tensor k_rope_pos_offset, bool causal,
+                   RoPEMode rope_mode, double rotary_scale, double rotary_theta, double sm_scale,
+                   Tensor attn_output, Tensor attn_lse, TVMStreamHandle compute_stream) {
     TVM_FFI_THROW(InternalError) << "MHA computation is not supported by the current backend";
   }
 
@@ -118,13 +121,14 @@ class TIRPagedPrefillFunc : public PagedPrefillFunc {
   explicit TIRPagedPrefillFunc(ffi::Function attn_func, AttnKind attn_kind)
       : PagedPrefillFunc(std::move(attn_func), attn_kind, AttnBackendKind::kTIR) {}
 
-  void MHA(int depth, Tensor q, Tensor qo_indptr, Tensor pages, Tensor page_indptr,
-           Tensor page_indices, Tensor length_info, Tensor q_rope_position,
+  void MHA(int depth, Tensor q, Tensor qo_indptr, Tensor pages, Tensor scales,
+           Tensor page_indptr, Tensor page_indices, Tensor length_info, Tensor q_rope_position,
            Tensor k_rope_pos_offset, bool causal, RoPEMode rope_mode, double rotary_scale,
            double rotary_theta, double sm_scale, Tensor attn_output, Tensor attn_lse,
            TVMStreamHandle compute_stream) final {
-    attn_func_(q, qo_indptr, pages, page_indptr, page_indices, length_info, k_rope_pos_offset,
-               q_rope_position, attn_output, attn_lse, static_cast<int64_t>(causal),
+    attn_func_(q, qo_indptr, pages, scales, page_indptr, page_indices, length_info,
+               k_rope_pos_offset, q_rope_position, attn_output, attn_lse,
+               static_cast<int64_t>(causal),
                /*rotary_mode=*/static_cast<int64_t>(rope_mode == RoPEMode::kInline), rotary_scale,
                rotary_theta, sm_scale);
   }
@@ -145,8 +149,8 @@ class FlashInferPagedPrefillFunc : public PagedPrefillFunc {
       : PagedPrefillFunc(std::move(attn_func), attn_kind, AttnBackendKind::kFlashInfer),
         plan_func_(std::move(plan_func)) {}
 
-  void MHA(int depth, Tensor q, Tensor qo_indptr, Tensor pages, Tensor page_indptr,
-           Tensor page_indices, Tensor length_info, Tensor q_rope_position,
+  void MHA(int depth, Tensor q, Tensor qo_indptr, Tensor pages, Tensor /*scales*/,
+           Tensor page_indptr, Tensor page_indices, Tensor length_info, Tensor q_rope_position,
            Tensor k_rope_pos_offset, bool causal, RoPEMode rope_mode, double rotary_scale,
            double rotary_theta, double sm_scale, Tensor attn_output, Tensor attn_lse,
            TVMStreamHandle compute_stream) final {
@@ -399,10 +403,11 @@ class PagedDecodeFunc : public AttnBackendFunc {
                            AttnBackendKind backend_kind)
       : AttnBackendFunc(std::move(attn_func), attn_kind, backend_kind) {}
 
-  virtual void MHA(int depth, Tensor q, Tensor pages, Tensor page_indptr, Tensor page_indices,
-                   Tensor length_info, Tensor k_rope_pos_offset, Tensor q_rope_position,
-                   RoPEMode rope_mode, double rotary_scale, double rotary_theta, double sm_scale,
-                   Tensor attn_output, Tensor attn_lse, TVMStreamHandle compute_stream) {
+  virtual void MHA(int depth, Tensor q, Tensor pages, Tensor scales, Tensor page_indptr,
+                   Tensor page_indices, Tensor length_info, Tensor k_rope_pos_offset,
+                   Tensor q_rope_position, RoPEMode rope_mode, double rotary_scale,
+                   double rotary_theta, double sm_scale, Tensor attn_output, Tensor attn_lse,
+                   TVMStreamHandle compute_stream) {
     TVM_FFI_THROW(InternalError) << "MHA computation is not supported by the current backend";
   }
 
@@ -428,12 +433,13 @@ class TIRPagedDecodeFunc : public PagedDecodeFunc {
   explicit TIRPagedDecodeFunc(ffi::Function attn_func, AttnKind attn_kind)
       : PagedDecodeFunc(std::move(attn_func), attn_kind, AttnBackendKind::kTIR) {}
 
-  void MHA(int depth, Tensor q, Tensor pages, Tensor page_indptr, Tensor page_indices,
-           Tensor length_info, Tensor k_rope_pos_offset, Tensor q_rope_position, RoPEMode rope_mode,
-           double rotary_scale, double rotary_theta, double sm_scale, Tensor attn_output,
-           Tensor attn_lse, TVMStreamHandle compute_stream) final {
-    attn_func_(q, pages, page_indptr, page_indices, length_info, k_rope_pos_offset, q_rope_position,
-               attn_output, attn_lse,
+  void MHA(int depth, Tensor q, Tensor pages, Tensor scales, Tensor page_indptr,
+           Tensor page_indices, Tensor length_info, Tensor k_rope_pos_offset,
+           Tensor q_rope_position, RoPEMode rope_mode, double rotary_scale, double rotary_theta,
+           double sm_scale, Tensor attn_output, Tensor attn_lse,
+           TVMStreamHandle compute_stream) final {
+    attn_func_(q, pages, scales, page_indptr, page_indices, length_info, k_rope_pos_offset,
+               q_rope_position, attn_output, attn_lse,
                /*rotary_mode=*/static_cast<int64_t>(rope_mode == RoPEMode::kInline), rotary_scale,
                rotary_theta, sm_scale);
   }
@@ -453,10 +459,11 @@ class FlashInferPagedDecodeFunc : public PagedDecodeFunc {
       : PagedDecodeFunc(std::move(attn_func), attn_kind, AttnBackendKind::kFlashInfer),
         plan_func_(std::move(plan_func)) {}
 
-  void MHA(int depth, Tensor q, Tensor pages, Tensor page_indptr, Tensor page_indices,
-           Tensor length_info, Tensor k_rope_pos_offset, Tensor q_rope_position, RoPEMode rope_mode,
-           double rotary_scale, double rotary_theta, double sm_scale, Tensor attn_output,
-           Tensor attn_lse, TVMStreamHandle compute_stream) final {
+  void MHA(int depth, Tensor q, Tensor pages, Tensor /*scales*/, Tensor page_indptr,
+           Tensor page_indices, Tensor length_info, Tensor k_rope_pos_offset,
+           Tensor q_rope_position, RoPEMode rope_mode, double rotary_scale, double rotary_theta,
+           double sm_scale, Tensor attn_output, Tensor attn_lse,
+           TVMStreamHandle compute_stream) final {
     Device device = q->device;
     TVMStreamHandle original_stream = DeviceAPI::Get(device)->GetCurrentStream(device);
     DeviceAPI::Get(device)->SetStream(device, compute_stream);
@@ -526,7 +533,7 @@ class PagedPrefillTreeMaskFunc : public AttnBackendFunc {
                                     AttnBackendKind backend_kind)
       : AttnBackendFunc(std::move(attn_func), attn_kind, backend_kind) {}
 
-  virtual void MHA(Tensor q, Tensor qo_indptr, Tensor pages, Tensor page_indptr,
+  virtual void MHA(Tensor q, Tensor qo_indptr, Tensor pages, Tensor scales, Tensor page_indptr,
                    Tensor page_indices, Tensor length_info, Tensor k_rope_pos_offset,
                    Tensor q_rope_position, Tensor tree_attn_mn_indptr, Tensor tree_attn_mask,
                    RoPEMode rope_mode, double rotary_scale, double rotary_theta, double sm_scale,
@@ -556,13 +563,13 @@ class TIRPagedPrefillTreeMaskFunc : public PagedPrefillTreeMaskFunc {
   explicit TIRPagedPrefillTreeMaskFunc(ffi::Function attn_func, AttnKind attn_kind)
       : PagedPrefillTreeMaskFunc(std::move(attn_func), attn_kind, AttnBackendKind::kTIR) {}
 
-  void MHA(Tensor q, Tensor qo_indptr, Tensor pages, Tensor page_indptr, Tensor page_indices,
-           Tensor length_info, Tensor k_rope_pos_offset, Tensor q_rope_position,
-           Tensor tree_attn_mn_indptr, Tensor tree_attn_mask, RoPEMode rope_mode,
-           double rotary_scale, double rotary_theta, double sm_scale, Tensor attn_output,
-           Tensor attn_lse, TVMStreamHandle compute_stream) final {
-    attn_func_(q, qo_indptr, pages, page_indptr, page_indices, length_info, k_rope_pos_offset,
-               q_rope_position, attn_output, attn_lse,
+  void MHA(Tensor q, Tensor qo_indptr, Tensor pages, Tensor scales, Tensor page_indptr,
+           Tensor page_indices, Tensor length_info, Tensor k_rope_pos_offset,
+           Tensor q_rope_position, Tensor tree_attn_mn_indptr, Tensor tree_attn_mask,
+           RoPEMode rope_mode, double rotary_scale, double rotary_theta, double sm_scale,
+           Tensor attn_output, Tensor attn_lse, TVMStreamHandle compute_stream) final {
+    attn_func_(q, qo_indptr, pages, scales, page_indptr, page_indices, length_info,
+               k_rope_pos_offset, q_rope_position, attn_output, attn_lse,
                /*rotary_mode=*/static_cast<int64_t>(rope_mode == RoPEMode::kInline), rotary_scale,
                rotary_theta, sm_scale, tree_attn_mn_indptr, tree_attn_mask);
   }

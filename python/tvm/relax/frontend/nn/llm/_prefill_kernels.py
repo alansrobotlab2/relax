@@ -208,6 +208,8 @@ def _attention_prefill_cpu(
 def _attention_prefill(h_kv, h_q, d, dtype, sliding_window: bool, rope_scaling: dict[str, Any], target: Target, page_size: int = 16, dtype_kv=None):
     if dtype_kv is None:
         dtype_kv = dtype
+    use_int8_kv = (dtype_kv == "int8")
+    pages_dtype = "int8" if use_int8_kv else dtype_kv
     NUM_BLKS, LOAD_VEC, group_size, bdx, num_warps, tile_x, tile_y, tile_z = _get_prefill_kernel_config(h_kv, h_q, d, dtype, target)
 
     global_symbol = "batch_prefill_paged_kv"
@@ -222,6 +224,7 @@ def _attention_prefill(h_kv, h_q, d, dtype, sliding_window: bool, rope_scaling: 
         var_q: T.handle, # [total_len, h_q, d]
         var_q_indptr: T.handle, # [batch_size + 1]
         var_pages: T.handle, # [max_num_pages, 2, h_kv, page_size, d]
+        var_scales: T.handle, # [max_num_pages, 2, h_kv, page_size] fp32 (int8 dequant)
         var_page_indptr: T.handle, # [batch_size + 1]
         var_page_values: T.handle, # [nnz_pages]
         var_length_info: T.handle, # [b] when sliding window = False, or otherwise [3, b]
@@ -241,6 +244,7 @@ def _attention_prefill(h_kv, h_q, d, dtype, sliding_window: bool, rope_scaling: 
         nnz_pages = T.int32(is_size_var=True)
         max_num_pages = T.int32(is_size_var=True)
         pages_elem_offset = T.int64(is_size_var=True)
+        scales_elem_offset = T.int64(is_size_var=True)
         q_indptr_elem_offset = T.int32(is_size_var=True)
         page_indptr_elem_offset = T.int32(is_size_var=True)
         page_values_elem_offset = T.int32(is_size_var=True)
@@ -250,7 +254,8 @@ def _attention_prefill(h_kv, h_q, d, dtype, sliding_window: bool, rope_scaling: 
 
         q = T.match_buffer(var_q, (total_len, h_q, d), dtype)
         q_indptr = T.match_buffer(var_q_indptr, (batch_size + 1,), "int32", elem_offset=q_indptr_elem_offset)
-        pages = T.match_buffer(var_pages, (max_num_pages, 2, h_kv, page_size, d), dtype_kv, elem_offset=pages_elem_offset)
+        pages = T.match_buffer(var_pages, (max_num_pages, 2, h_kv, page_size, d), pages_dtype, elem_offset=pages_elem_offset)
+        scales = T.match_buffer(var_scales, (max_num_pages, 2, h_kv, page_size), "float32", elem_offset=scales_elem_offset)
         page_indptr = T.match_buffer(var_page_indptr, (batch_size + 1,), "int32", elem_offset=page_indptr_elem_offset)
         page_values = T.match_buffer(var_page_values, (nnz_pages,), "int32", elem_offset=page_values_elem_offset)
         k_rope_pos_offset = T.match_buffer(var_k_rope_pos_offset, (batch_size,), "int32", elem_offset=k_rope_pos_offset_elem_offset)
@@ -335,11 +340,14 @@ def _attention_prefill(h_kv, h_q, d, dtype, sliding_window: bool, rope_scaling: 
                                                     seq_offset: T.int32(is_size_var=True) = _get_seq_offset(cur_L, b_idx, length_info, sliding_window)  # type: ignore
                                                     page_no: T.int32(is_size_var=True) = page_values[cur_page_indptr_begin + T.floordiv(seq_offset, page_size)]  # type: ignore
                                                     page_offset: T.int32(is_size_var=True) = T.floormod(seq_offset, page_size)  # type: ignore
-                                                    K_smem[i, j] = T.if_then_else(
-                                                        rotary_mode == 1,
-                                                        _rope(pages, k_rope_pos_offset[b_idx] + cur_L, d, rope_theta, rope_scale, (page_no, 0, by, page_offset, j), dtype, rope_scaling),
-                                                        T.cast(pages[page_no, 0, by, page_offset, j], dtype)
-                                                    )
+                                                    if use_int8_kv:
+                                                        K_smem[i, j] = T.cast(pages[page_no, 0, by, page_offset, j], dtype) * T.cast(scales[page_no, 0, by, page_offset], dtype)
+                                                    else:
+                                                        K_smem[i, j] = T.if_then_else(
+                                                            rotary_mode == 1,
+                                                            _rope(pages, k_rope_pos_offset[b_idx] + cur_L, d, rope_theta, rope_scale, (page_no, 0, by, page_offset, j), dtype, rope_scaling),
+                                                            T.cast(pages[page_no, 0, by, page_offset, j], dtype)
+                                                        )
                                                 else:
                                                     K_smem[i, j] = 0.0
                                         T.tvm_storage_sync("shared")
@@ -353,7 +361,10 @@ def _attention_prefill(h_kv, h_q, d, dtype, sliding_window: bool, rope_scaling: 
                                                     seq_offset: T.int32(is_size_var=True) = _get_seq_offset(cur_L, b_idx, length_info, sliding_window)  # type: ignore
                                                     page_no: T.int32(is_size_var=True) = page_values[cur_page_indptr_begin + T.floordiv(seq_offset, page_size)]  # type: ignore
                                                     page_offset: T.int32(is_size_var=True) = T.floormod(seq_offset, page_size)  # type: ignore
-                                                    V_smem[i, j] = T.cast(pages[page_no, 1, by, page_offset, j], dtype)
+                                                    if use_int8_kv:
+                                                        V_smem[i, j] = T.cast(pages[page_no, 1, by, page_offset, j], dtype) * T.cast(scales[page_no, 1, by, page_offset], dtype)
+                                                    else:
+                                                        V_smem[i, j] = T.cast(pages[page_no, 1, by, page_offset, j], dtype)
                                                 else:
                                                     V_smem[i, j] = 0.0
                                         T.tvm_storage_sync("shared")

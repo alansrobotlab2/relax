@@ -183,10 +183,14 @@ def _attention_decode(num_kv_heads, num_qo_heads, head_dim, qkv_dtype, sliding_w
     H_qo = num_qo_heads
     H_kv = num_kv_heads
     D = head_dim
-    # dtype_kv: paged-buffer storage dtype (e.g. float8_e4m3fn). Defaults to qkv_dtype.
+    # dtype_kv: paged-buffer storage dtype (e.g. float8_e4m3fn, int8). Defaults
+    # to qkv_dtype. Phase 6: when int8, K/V are dequantized on read by
+    # multiplying by per-token fp32 scales.
     if dtype_kv is None:
         dtype_kv = qkv_dtype
-    page_dtype_bytes = 1 if "float8" in dtype_kv else qkv_dtype_bytes
+    use_int8_kv = (dtype_kv == "int8")
+    pages_dtype = "int8" if use_int8_kv else dtype_kv
+    page_dtype_bytes = 1 if (use_int8_kv or "float8" in dtype_kv) else qkv_dtype_bytes
 
     THREAD_LIMIT = 512
     TILE_SIZE_PER_BDX = 2
@@ -223,6 +227,7 @@ def _attention_decode(num_kv_heads, num_qo_heads, head_dim, qkv_dtype, sliding_w
     def batch_decode_paged_kv(
         Q_handle: T.handle,
         pages_handle: T.handle,
+        scales_handle: T.handle,
         page_table_indptr_handle: T.handle,
         page_table_values_handle: T.handle,
         var_length_info: T.handle, # [b] when sliding window = False, or otherwise [3, b]
@@ -240,6 +245,7 @@ def _attention_decode(num_kv_heads, num_qo_heads, head_dim, qkv_dtype, sliding_w
         nnz_pages = T.int32(is_size_var=True)
         max_num_pages = T.int32(is_size_var=True)
         pages_elem_offset = T.int64(is_size_var=True)
+        scales_elem_offset = T.int64(is_size_var=True)
         page_indptr_elem_offset = T.int32(is_size_var=True)
         page_values_elem_offset = T.int32(is_size_var=True)
         k_rope_pos_offset_elem_offset = T.int32(is_size_var=True)
@@ -247,7 +253,8 @@ def _attention_decode(num_kv_heads, num_qo_heads, head_dim, qkv_dtype, sliding_w
         length_info_elem_offset = T.int32(is_size_var=True)
 
         Q = T.match_buffer(Q_handle, (B, H_qo, D), qkv_dtype)
-        pages = T.match_buffer(pages_handle, (max_num_pages, 2, H_kv, page_size, D), dtype_kv, elem_offset=pages_elem_offset)
+        pages = T.match_buffer(pages_handle, (max_num_pages, 2, H_kv, page_size, D), pages_dtype, elem_offset=pages_elem_offset)
+        scales = T.match_buffer(scales_handle, (max_num_pages, 2, H_kv, page_size), "float32", elem_offset=scales_elem_offset)
         page_table_indptr = T.match_buffer(page_table_indptr_handle, (B + 1,), "int32", elem_offset=page_indptr_elem_offset)
         page_table_values = T.match_buffer(page_table_values_handle, (nnz_pages,), "int32", elem_offset=page_values_elem_offset)
         k_rope_pos_offset = T.match_buffer(k_rope_pos_offset_handle, (B,), "int32", elem_offset=k_rope_pos_offset_elem_offset)
@@ -323,13 +330,22 @@ def _attention_decode(num_kv_heads, num_qo_heads, head_dim, qkv_dtype, sliding_w
                                                 seq_offset: T.int32(is_size_var=True) = _get_seq_offset(row_g, batch_idx, length_info, sliding_window)  # type: ignore
                                                 page_no: T.int32(is_size_var=True) = page_table_values[cur_page_indptr_begin + T.floordiv(seq_offset, page_size)]  # type: ignore
                                                 page_offset: T.int32(is_size_var=True) = T.floormod(seq_offset, page_size)  # type: ignore
-                                                for vec in T.vectorized(VEC_SIZE):
-                                                    K_smem[tile_start_s + j, tx * VEC_SIZE + vec] = T.if_then_else(
-                                                        rotary_mode == 1,
-                                                        _rope(pages, k_rope_pos_offset[batch_idx] + row_g, head_dim, rope_theta, rope_scale, (page_no, 0, by, page_offset, tx * VEC_SIZE + vec), qkv_dtype, rope_scaling),
-                                                        T.cast(pages[page_no, 0, by, page_offset, tx * VEC_SIZE + vec], qkv_dtype)
-                                                    )
-                                                    V_smem[tile_start_s + j, tx * VEC_SIZE + vec] = T.cast(pages[page_no, 1, by, page_offset, tx * VEC_SIZE + vec], qkv_dtype)
+                                                if use_int8_kv:
+                                                    # int8 dequant: cast int8 → fp16 (cvt.rn.f16.s8) then × scale.
+                                                    # rotary_mode == 1 (kInline RoPE applied at attention time on
+                                                    # cached K) is not supported with int8 KV; Qwen3.x uses kNormal
+                                                    # so this branch is unreachable in practice.
+                                                    for vec in T.vectorized(VEC_SIZE):
+                                                        K_smem[tile_start_s + j, tx * VEC_SIZE + vec] = T.cast(pages[page_no, 0, by, page_offset, tx * VEC_SIZE + vec], qkv_dtype) * T.cast(scales[page_no, 0, by, page_offset], qkv_dtype)
+                                                        V_smem[tile_start_s + j, tx * VEC_SIZE + vec] = T.cast(pages[page_no, 1, by, page_offset, tx * VEC_SIZE + vec], qkv_dtype) * T.cast(scales[page_no, 1, by, page_offset], qkv_dtype)
+                                                else:
+                                                    for vec in T.vectorized(VEC_SIZE):
+                                                        K_smem[tile_start_s + j, tx * VEC_SIZE + vec] = T.if_then_else(
+                                                            rotary_mode == 1,
+                                                            _rope(pages, k_rope_pos_offset[batch_idx] + row_g, head_dim, rope_theta, rope_scale, (page_no, 0, by, page_offset, tx * VEC_SIZE + vec), qkv_dtype, rope_scaling),
+                                                            T.cast(pages[page_no, 0, by, page_offset, tx * VEC_SIZE + vec], qkv_dtype)
+                                                        )
+                                                        V_smem[tile_start_s + j, tx * VEC_SIZE + vec] = T.cast(pages[page_no, 1, by, page_offset, tx * VEC_SIZE + vec], qkv_dtype)
                                             else:
                                                 for vec in T.vectorized(VEC_SIZE):
                                                     K_smem[tile_start_s + j, tx * VEC_SIZE + vec] = 0.0

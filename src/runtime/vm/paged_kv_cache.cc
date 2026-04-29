@@ -129,6 +129,15 @@ class PagedAttentionKVCacheObj : public AttentionKVCacheObj {
    * Along on the "2" dimension, index 0 stands for K and 1 stands for V.
    */
   std::vector<Tensor> pages_;
+  /*!
+   * \brief Phase 6: parallel per-token fp32 scale tensors, one per layer.
+   * Shape per layer: (num_total_pages, 2, num_kv_heads, page_size). Allocated
+   * unconditionally for kernel-signature uniformity (TIR kernels accept the
+   * scales handle regardless of dtype_kv); only written/read when dtype_kv is
+   * int8. ~1 MB per layer at 35B-A3B (10 layers ~ 10 MB total) — negligible
+   * vs the page bytes.
+   */
+  std::vector<Tensor> scales_;
   /*! \brief The whole KV cache allocated by NVSHMEM*/
   Tensor nvshmem_pages_;
   /*! \brief The list of ids of released pages for page reuse. */
@@ -346,6 +355,12 @@ class PagedAttentionKVCacheObj : public AttentionKVCacheObj {
     }
 
     pages_.reserve(num_layers);
+    scales_.reserve(num_layers);
+    // Phase 6: scales tensor shape per MHA layer = (num_total_pages, 2,
+    // num_kv_heads, page_size). For non-MHA layers (MLA, LinearAttn) the
+    // scales tensor is allocated as a 1-element placeholder — never accessed
+    // by the kernel but kept to keep ``scales_[i]`` indexable.
+    DataType scales_dtype = DataType::Float(32);
     if (enable_kv_transfer) {
       // For now, KV transfer only supports MHA.
       for (AttnKind attn_kind : attn_kinds_) {
@@ -367,6 +382,8 @@ class PagedAttentionKVCacheObj : public AttentionKVCacheObj {
             {num_total_pages_, 2, num_kv_heads_, page_size_, qk_head_dim_}, nvshmem_pages_->dtype,
             i * num_total_pages_ * 2 * num_kv_heads_ * page_size_ * qk_head_dim_ *
                 nvshmem_pages_.DataType().bytes()));
+        scales_.push_back(Tensor::Empty(
+            {num_total_pages_, 2, num_kv_heads_, page_size_}, scales_dtype, device));
       }
 
       const auto f_transfer_kv_ptr = tvm::ffi::Function::GetGlobal("nvshmem.KVTransfer");
@@ -378,10 +395,17 @@ class PagedAttentionKVCacheObj : public AttentionKVCacheObj {
       f_transfer_kv_page_to_page_ = *f_transfer_kv_page_to_page_ptr;
     } else {
       for (int i = 0; i < num_layers; ++i) {
-        ffi::Shape kv_cache_shape =
-            GetKVCacheShape(attn_kinds_[layer_id_begin_offset_ + i], num_total_pages,
-                            reserved_num_seqs, num_kv_heads, page_size, qk_head_dim, v_head_dim);
+        AttnKind layer_kind = attn_kinds_[layer_id_begin_offset_ + i];
+        ffi::Shape kv_cache_shape = GetKVCacheShape(
+            layer_kind, num_total_pages, reserved_num_seqs, num_kv_heads, page_size, qk_head_dim,
+            v_head_dim);
         pages_.push_back(Tensor::Empty(kv_cache_shape, dtype_kv, device));
+        if (layer_kind == AttnKind::kMHA || layer_kind == AttnKind::kMHASliding) {
+          scales_.push_back(Tensor::Empty(
+              {num_total_pages, 2, num_kv_heads, page_size}, scales_dtype, device));
+        } else {
+          scales_.push_back(Tensor::Empty({1}, scales_dtype, device));
+        }
       }
     }
 
@@ -697,7 +721,7 @@ class PagedAttentionKVCacheObj : public AttentionKVCacheObj {
     }
     for (int layer = 0; layer < num_layers_; ++layer) {
       Tensor page_layer_view = pages_[layer];
-      f_copy_single_page_(page_layer_view, src_page_id, tgt_page_id, copy_length);
+      f_copy_single_page_(page_layer_view, scales_[layer], src_page_id, tgt_page_id, copy_length);
     }
     if (copy_stream_ != compute_stream_) {
       // Set the compute stream back.
@@ -728,7 +752,7 @@ class PagedAttentionKVCacheObj : public AttentionKVCacheObj {
     }
     TVM_FFI_ICHECK(f_compact_copy_.defined()) << "Function \"f_compact_copy\" is not defined.";
     for (int layer = 0; layer < num_layers_; ++layer) {
-      f_compact_copy_(pages_[layer], commit_copy_length_indptr_view,
+      f_compact_copy_(pages_[layer], scales_[layer], commit_copy_length_indptr_view,
                       commit_copy_src_dst_pos_in_page_table_view, cur_batch_size_);
     }
     if (copy_stream_ != compute_stream_) {
@@ -1349,8 +1373,8 @@ class PagedAttentionKVCacheObj : public AttentionKVCacheObj {
     // Part 3. Append k/v data to kv-cache if flag "append_before_attn" is set.
     TVM_FFI_ICHECK(f_transpose_append_mha_.defined());
     if (append_before_attn_) {
-      f_transpose_append_mha_.value()(pages_[local_layer_id], k_data, v_data,
-                                      append_position_map_view_);
+      f_transpose_append_mha_.value()(pages_[local_layer_id], scales_[local_layer_id], k_data,
+                                      v_data, append_position_map_view_);
     }
     // Part 4: KV transfer
     if (page_to_page_transfer_kv_) {
@@ -1377,8 +1401,8 @@ class PagedAttentionKVCacheObj : public AttentionKVCacheObj {
     AttentionInternal(layer_id, q_data, k_data, v_data, o_data_view, sm_scale);
     // Part 6. Append k/v data to kv-cache if flag "append_before_attn" is not set.
     if (!append_before_attn_) {
-      f_transpose_append_mha_.value()(pages_[local_layer_id], k_data, v_data,
-                                      append_position_map_view_);
+      f_transpose_append_mha_.value()(pages_[local_layer_id], scales_[local_layer_id], k_data,
+                                      v_data, append_position_map_view_);
     }
   }
 
@@ -1656,7 +1680,8 @@ class PagedAttentionKVCacheObj : public AttentionKVCacheObj {
     for (int64_t layer_id = 0; layer_id < num_layers_; ++layer_id) {
       TVM_FFI_ICHECK(attn_kinds_[layer_id] == AttnKind::kMHA)
           << "Only MHA is supported for DebugGetKV";
-      f_debug_get_kv_.value()(pages_[layer_id], position_map_device, k_data, v_data, layer_id);
+      f_debug_get_kv_.value()(pages_[layer_id], scales_[layer_id], position_map_device, k_data,
+                              v_data, layer_id);
     }
   }
 
@@ -2207,21 +2232,22 @@ class PagedAttentionKVCacheObj : public AttentionKVCacheObj {
       if (append_before_attn_ && !is_chain_on_depths_[d]) {
         TVM_FFI_ICHECK_NOTNULL(f_attention_prefill_with_tree_mask_paged_kv_);
         f_attention_prefill_with_tree_mask_paged_kv_->MHA(
-            q_data, qo_indptr_on_depths_view_[d], pages_[local_layer_id], page_indptr, page_indices,
-            length_info, k_rope_pos, q_rope_position_map_view_, tree_attn_mn_indptr_view_[d],
-            tree_attn_mask_view_[d], rope_mode_, rotary_scale, rotary_theta, sm_scale, attn_output,
-            attn_lse, compute_stream_);
+            q_data, qo_indptr_on_depths_view_[d], pages_[local_layer_id], scales_[local_layer_id],
+            page_indptr, page_indices, length_info, k_rope_pos, q_rope_position_map_view_,
+            tree_attn_mn_indptr_view_[d], tree_attn_mask_view_[d], rope_mode_, rotary_scale,
+            rotary_theta, sm_scale, attn_output, attn_lse, compute_stream_);
       } else if (use_decode_kernel_[d]) {
         // Use decode kernel for depth d
         TVM_FFI_ICHECK_NOTNULL(f_decode);
-        f_decode->MHA(d, q_data, pages_[local_layer_id], page_indptr, page_indices, length_info,
-                      k_rope_pos, q_rope_position_map_view_, rope_mode_, rotary_scale, rotary_theta,
-                      sm_scale, attn_output, attn_lse, compute_stream_);
+        f_decode->MHA(d, q_data, pages_[local_layer_id], scales_[local_layer_id], page_indptr,
+                      page_indices, length_info, k_rope_pos, q_rope_position_map_view_, rope_mode_,
+                      rotary_scale, rotary_theta, sm_scale, attn_output, attn_lse, compute_stream_);
       } else {
         // Use prefill kernel for depth d
         TVM_FFI_ICHECK_NOTNULL(f_prefill);
-        f_prefill->MHA(d, q_data, qo_indptr_on_depths_view_[d], pages_[local_layer_id], page_indptr,
-                       page_indices, length_info, q_rope_position_map_view_, k_rope_pos,
+        f_prefill->MHA(d, q_data, qo_indptr_on_depths_view_[d], pages_[local_layer_id],
+                       scales_[local_layer_id], page_indptr, page_indices, length_info,
+                       q_rope_position_map_view_, k_rope_pos,
                        /*causal=*/false,
                        /*rotary_mode=*/rope_mode_, rotary_scale, rotary_theta, sm_scale,
                        attn_output, attn_lse, compute_stream_);
