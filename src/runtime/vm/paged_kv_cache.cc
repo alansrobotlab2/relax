@@ -287,6 +287,7 @@ class PagedAttentionKVCacheObj : public AttentionKVCacheObj {
       int64_t num_total_pages, int64_t prefill_chunk_size, bool support_sliding_window,
       RoPEMode rope_mode, double rotary_scale, double rotary_theta,
       ffi::Optional<Tensor> rope_ext_factors, bool enable_kv_transfer, DLDataType dtype,
+      DLDataType dtype_kv,
       Device device, ffi::Optional<ffi::Function> f_transpose_append_mha,
       ffi::Optional<ffi::Function> f_transpose_append_mla, ffi::Function f_compact_copy,
       std::unique_ptr<RaggedPrefillFunc> f_attention_prefill_ragged,
@@ -359,7 +360,7 @@ class PagedAttentionKVCacheObj : public AttentionKVCacheObj {
       nvshmem_pages_ =
           (*f_nvshmem_empty)(
               ffi::Shape({num_layers, num_total_pages, 2, num_kv_heads, page_size, qk_head_dim}),
-              dtype, device)
+              dtype_kv, device)
               .cast<Tensor>();
       for (int i = 0; i < num_layers; ++i) {
         pages_.push_back(nvshmem_pages_.CreateView(
@@ -380,7 +381,7 @@ class PagedAttentionKVCacheObj : public AttentionKVCacheObj {
         ffi::Shape kv_cache_shape =
             GetKVCacheShape(attn_kinds_[layer_id_begin_offset_ + i], num_total_pages,
                             reserved_num_seqs, num_kv_heads, page_size, qk_head_dim, v_head_dim);
-        pages_.push_back(Tensor::Empty(kv_cache_shape, dtype, device));
+        pages_.push_back(Tensor::Empty(kv_cache_shape, dtype_kv, device));
       }
     }
 
@@ -1285,8 +1286,10 @@ class PagedAttentionKVCacheObj : public AttentionKVCacheObj {
     TVM_FFI_ICHECK_GE(local_layer_id, 0);
     TVM_FFI_ICHECK_LT(local_layer_id, num_layers_);
     Tensor pages = pages_[local_layer_id];
-    TVM_FFI_ICHECK(qkv_data.DataType() == pages.DataType());
-    TVM_FFI_ICHECK(o_data.DataType() == pages.DataType());
+    // Phase 5: pages may be in dtype_kv (fp8) while qkv_data/o_data are in
+    // dtype (fp16/bf16). Only require qkv and o to share a dtype; the kernel
+    // handles the page-buffer cast.
+    TVM_FFI_ICHECK(qkv_data.DataType() == o_data.DataType());
     TVM_FFI_ICHECK(attn_kinds_[layer_id] == AttnKind::kMHA ||
                    attn_kinds_[layer_id] == AttnKind::kMHASliding);
 
@@ -1386,10 +1389,10 @@ class PagedAttentionKVCacheObj : public AttentionKVCacheObj {
     TVM_FFI_ICHECK_GE(local_layer_id, 0);
     TVM_FFI_ICHECK_LT(local_layer_id, num_layers_);
     Tensor pages = pages_[local_layer_id];
-    TVM_FFI_ICHECK(q_data.DataType() == pages.DataType());
-    TVM_FFI_ICHECK(k_data.DataType() == pages.DataType());
-    TVM_FFI_ICHECK(v_data.DataType() == pages.DataType());
-    TVM_FFI_ICHECK(o_data.DataType() == pages.DataType());
+    // Phase 5: pages may be in dtype_kv (fp8); just require q/k/v/o agree.
+    TVM_FFI_ICHECK(q_data.DataType() == k_data.DataType());
+    TVM_FFI_ICHECK(q_data.DataType() == v_data.DataType());
+    TVM_FFI_ICHECK(q_data.DataType() == o_data.DataType());
     AttnKind attn_kind = attn_kinds_[layer_id];
 
     // q_data: (num_total_length, num_qo_heads, qk_head_dim)
@@ -1429,8 +1432,8 @@ class PagedAttentionKVCacheObj : public AttentionKVCacheObj {
     TVM_FFI_ICHECK_GE(local_layer_id, 0);
     TVM_FFI_ICHECK_LT(local_layer_id, num_layers_);
     Tensor pages = pages_[local_layer_id];
-    TVM_FFI_ICHECK(q_data.DataType() == pages.DataType());
-    TVM_FFI_ICHECK(o_data.DataType() == pages.DataType());
+    // Phase 5: pages may be fp8; only require q/o to share dtype.
+    TVM_FFI_ICHECK(q_data.DataType() == o_data.DataType());
     AttnKind attn_kind = attn_kinds_[layer_id];
 
     // q_data: (num_total_length, num_qo_heads, qk_head_dim)
@@ -2457,7 +2460,10 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   refl::GlobalDef().def_packed(
       "vm.builtin.paged_attention_kv_cache_create", [](ffi::PackedArgs args, ffi::Any* rv) {
         // Todo: cuda graph arg
-        TVM_FFI_ICHECK(args.size() == 28 || args.size() == 29)
+        // 28 = legacy minimum, 29 = previous extension. Phase 5 may append a
+        // trailing String argument carrying the page (KV) dtype name; check
+        // that case explicitly below.
+        TVM_FFI_ICHECK(args.size() == 28 || args.size() == 29 || args.size() == 30)
             << "Invalid number of KV cache constructor args: " << args.size();
         ffi::Shape cache_config = args[0].cast<ffi::Shape>();
         ffi::Shape layer_indptr_tuple = args[1].cast<ffi::Shape>();
@@ -2539,12 +2545,22 @@ TVM_FFI_STATIC_INIT_BLOCK() {
         }
         // NOTE: We will remove this legacy construction after finishing the transition phase.
         // Some `ffi::Function()` here are placeholders that will be filled.
+        // Phase 5: 30th arg (when present) is a DataType carrying the page
+        // (KV) dtype. Older payloads default to dtype == dtype_kv.
+        DLDataType page_dtype = init->dtype;
+        // Phase 5: if the LAST arg is a String, treat it as the KV dtype name.
+        if (args.size() >= 29) {
+          if (auto opt_dtype_kv = args[args.size() - 1].as<ffi::String>()) {
+            DataType dtype_kv_obj(ffi::StringToDLDataType(opt_dtype_kv.value()));
+            page_dtype = dtype_kv_obj;
+          }
+        }
         ObjectPtr<PagedAttentionKVCacheObj> n = ffi::make_object<PagedAttentionKVCacheObj>(
             page_size, num_layers, layer_id_begin_offset, layer_id_end_offset, num_qo_heads,
             num_kv_heads, qk_head_dim, v_head_dim, attn_kinds_vec, reserved_num_seqs,
             num_total_pages, prefill_chunk_size, support_sliding_window, RoPEMode(rope_mode),
             rotary_scale, rotary_theta, std::move(rope_ext_factors), enable_kv_transfer,  //
-            init->dtype, init->device,                                                    //
+            init->dtype, page_dtype, init->device,                                        //
             std::move(f_transpose_append_mha), std::move(f_transpose_append_mla),
             std::move(f_compact_copy), std::move(f_attention_prefill_ragged),
             std::move(f_attention_prefill), std::move(f_attention_decode),

@@ -37,8 +37,15 @@ from tvm.target import Target
 from ._kernel_common import get_max_num_threads_per_block
 
 
-def _kv_cache_transpose_append(num_key_value_heads, head_dim, dtype, page_size: int = 16):
-    """Return the TIR function that appends new k/v data to PagedKVCache."""
+def _kv_cache_transpose_append(num_key_value_heads, head_dim, dtype, page_size: int = 16, dtype_kv=None):
+    """Return the TIR function that appends new k/v data to PagedKVCache.
+
+    When ``dtype_kv`` differs from ``dtype`` (Phase 5 fp8-KV path), the page
+    buffer is stored in ``dtype_kv`` (e.g. float8_e4m3fn) and the input K/V
+    tensors (in ``dtype``) are cast on write. No dynamic scale is applied yet
+    — relies on activations being within the ``dtype_kv`` representable range.
+    """
+    dtype_kv = dtype_kv or dtype
 
     @T.prim_func
     def tir_kv_cache_transpose_append(
@@ -52,7 +59,7 @@ def _kv_cache_transpose_append(num_key_value_heads, head_dim, dtype, page_size: 
         num_pages = T.int64()
         pages_elem_offset = T.int64()
         position_map_elem_offset = T.int32()
-        pages = T.match_buffer(var_pages, (num_pages, 2, num_key_value_heads, page_size, head_dim), dtype, elem_offset=pages_elem_offset)
+        pages = T.match_buffer(var_pages, (num_pages, 2, num_key_value_heads, page_size, head_dim), dtype_kv, elem_offset=pages_elem_offset)
         k_data = T.match_buffer(var_k_data, (ntoken, num_key_value_heads, head_dim), dtype)
         v_data = T.match_buffer(var_v_data, (ntoken, num_key_value_heads, head_dim), dtype)
         position_map = T.match_buffer(var_position_map, (ntoken,), "int32", elem_offset=position_map_elem_offset)
@@ -63,13 +70,13 @@ def _kv_cache_transpose_append(num_key_value_heads, head_dim, dtype, page_size: 
                     T.reads(position_map[vgpos], k_data[vgpos, vh, vf])
                     T.writes(pages[position_map[vgpos] // page_size, 0, vh, position_map[vgpos] % page_size, vf])
                     position: T.int32 = position_map[vgpos]  # type: ignore
-                    pages[T.floordiv(position, page_size), 0, vh, T.floormod(position, page_size), vf] = k_data[vgpos, vh, vf]
+                    pages[T.floordiv(position, page_size), 0, vh, T.floormod(position, page_size), vf] = T.cast(k_data[vgpos, vh, vf], dtype_kv)
                 with T.sblock("v_transpose_append"):
                     vgpos, vh, vf = T.axis.remap("SSS", [global_pos, h, f])
                     T.reads(position_map[vgpos], v_data[vgpos, vh, vf])
                     T.writes(pages[position_map[vgpos] // page_size, 1, vh, position_map[vgpos] % page_size, vf])
                     position: T.int32 = position_map[vgpos] # type: ignore[name-defined,no-redef]
-                    pages[T.floordiv(position, page_size), 1, vh, T.floormod(position, page_size), vf] = v_data[vgpos, vh, vf]
+                    pages[T.floordiv(position, page_size), 1, vh, T.floormod(position, page_size), vf] = T.cast(v_data[vgpos, vh, vf], dtype_kv)
 
     return tir_kv_cache_transpose_append
 
@@ -103,8 +110,12 @@ def _kv_cache_transpose_append_mla(d_qk: int, dtype, page_size: int = 16):
     return tir_kv_cache_transpose_append_mla
 
 
-def _kv_cache_debug_get_kv(num_hidden_layers, num_key_value_heads, head_dim, dtype):
-    """Return the TIR function that fetches the k/v data on given positions and layer."""
+def _kv_cache_debug_get_kv(num_hidden_layers, num_key_value_heads, head_dim, dtype, dtype_kv=None):
+    """Return the TIR function that fetches the k/v data on given positions and layer.
+
+    Pages buffer is in ``dtype_kv``; output is in ``dtype``. Reads cast on the fly.
+    """
+    dtype_kv = dtype_kv or dtype
 
     @T.prim_func
     def tir_kv_cache_debug_get_kv(
@@ -120,7 +131,7 @@ def _kv_cache_debug_get_kv(num_hidden_layers, num_key_value_heads, head_dim, dty
         num_pages = T.int64()
         pages_elem_offset = T.int64()
         position_map_elem_offset = T.int64()
-        pages = T.match_buffer(var_pages, (num_pages, 2, num_key_value_heads, page_size, head_dim), dtype,elem_offset=pages_elem_offset)
+        pages = T.match_buffer(var_pages, (num_pages, 2, num_key_value_heads, page_size, head_dim), dtype_kv,elem_offset=pages_elem_offset)
         position_map = T.match_buffer(var_position_map, (seqlen,), "int32", elem_offset=position_map_elem_offset)
         k_data = T.match_buffer(var_k_data, (num_hidden_layers, seqlen, num_key_value_heads, head_dim), dtype)
         v_data = T.match_buffer(var_v_data, (num_hidden_layers, seqlen, num_key_value_heads, head_dim), dtype)
@@ -130,8 +141,8 @@ def _kv_cache_debug_get_kv(num_hidden_layers, num_key_value_heads, head_dim, dty
                 T.reads(position_map[vp], pages[position_map[vp] // page_size, 0:2, vh, position_map[vp] % page_size, vd])
                 T.writes(k_data[layer_id, vp, vh, vd], v_data[layer_id, vp, vh, vd])
                 position: T.int32 = position_map[vp] # type: ignore[name-defined]
-                k_data[layer_id, vp, vh, vd] = pages[T.floordiv(position, page_size), 0, vh, T.floormod(position, page_size), vd]
-                v_data[layer_id, vp, vh, vd] = pages[T.floordiv(position, page_size), 1, vh, T.floormod(position, page_size), vd]
+                k_data[layer_id, vp, vh, vd] = T.cast(pages[T.floordiv(position, page_size), 0, vh, T.floormod(position, page_size), vd], dtype)
+                v_data[layer_id, vp, vh, vd] = T.cast(pages[T.floordiv(position, page_size), 1, vh, T.floormod(position, page_size), vd], dtype)
 
     return tir_kv_cache_debug_get_kv
 
@@ -166,7 +177,9 @@ def _kv_cache_debug_get_kv_mla(num_hidden_layers, d_qk, dtype):
     return tir_kv_cache_debug_get_kv_mla
 
 
-def _copy_single_page(num_heads, page_size, head_dim, dtype, target: Target):
+def _copy_single_page(num_heads, page_size, head_dim, dtype, target: Target, dtype_kv=None):
+    """Memcpy of paged buffer in ``dtype_kv``. No quantization; pure byte copy."""
+    dtype_kv = dtype_kv or dtype
     tx = get_max_num_threads_per_block(target)
 
     @T.prim_func
@@ -174,7 +187,7 @@ def _copy_single_page(num_heads, page_size, head_dim, dtype, target: Target):
         T.func_attr({"tirx.is_scheduled": True})
         num_pages = T.int32()
         pages_elem_offset = T.int64()
-        pages = T.match_buffer(var_pages, (num_pages, 2, num_heads, page_size, head_dim), dtype, elem_offset=pages_elem_offset)
+        pages = T.match_buffer(var_pages, (num_pages, 2, num_heads, page_size, head_dim), dtype_kv, elem_offset=pages_elem_offset)
 
         for b in T.thread_binding((copy_length * num_heads * head_dim + tx - 1) // tx, thread="blockIdx.x"):
             for t in T.thread_binding(tx, thread="threadIdx.x"):
@@ -232,7 +245,9 @@ def _copy_single_page_cpu(num_heads, page_size, head_dim, dtype):
     return copy_single_page_cpu
 
 
-def _compact_kv_copy(num_heads, head_dim, dtype, target: Target, page_size: int = 16):
+def _compact_kv_copy(num_heads, head_dim, dtype, target: Target, page_size: int = 16, dtype_kv=None):
+    """Memcpy of paged buffer in ``dtype_kv``. No quantization; pure byte copy."""
+    dtype_kv = dtype_kv or dtype
     tx = get_max_num_threads_per_block(target)
 
     @T.prim_func
@@ -243,7 +258,7 @@ def _compact_kv_copy(num_heads, head_dim, dtype, target: Target, page_size: int 
         copy_length_indptr_elem_offset = T.int32()
         copy_src_dst_pos_elem_offset = T.int32()
         pages_elem_offset = T.int64()
-        pages = T.match_buffer(var_pages, (num_pages, 2, num_heads, page_size, head_dim), dtype, elem_offset=pages_elem_offset)
+        pages = T.match_buffer(var_pages, (num_pages, 2, num_heads, page_size, head_dim), dtype_kv, elem_offset=pages_elem_offset)
         copy_length_indptr = T.match_buffer(var_copy_length_indptr, (batch_size + 1,), "int32", elem_offset=copy_length_indptr_elem_offset)
         copy_src_dst_pos = T.match_buffer(var_copy_src_dst_pos, (2, total_copy_length), "int32", elem_offset=copy_src_dst_pos_elem_offset)
 

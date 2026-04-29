@@ -227,7 +227,10 @@ std::string CodeGenCUDA::Finish() {
   }
 
   if (enable_fp8_) {
-    decl_stream << "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)\n";
+    // FP8 storage types and software conversions are available on any sm with
+    // CUDA toolkit >= 11.8 (cuda_fp8.h). Native FP8 MMA requires sm_89+, but
+    // type aliases / conversions do not. Gate by toolkit version, not arch.
+    decl_stream << "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)\n";
     decl_stream << "#include <cuda_fp8.h>\n";
     decl_stream << "using fp8_e4_t = __nv_fp8_e4m3;\n";
     decl_stream << "using fp8_e4x2_t = __nv_fp8x2_e4m3;\n";
@@ -239,11 +242,14 @@ std::string CodeGenCUDA::Finish() {
     decl_stream << "using fp8_e5x4_t = __nv_fp8x4_e5m2;\n";
     decl_stream << "struct fp8_e5x8_t {\n fp8_e5_t data[8]; \n};\n";
     decl_stream << "struct fp8_e5x16_t {\n fp8_e5_t data[16]; \n};\n";
+    decl_stream << "#if (__CUDACC_VER_MAJOR__ > 12) || "
+                   "(__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 7)\n";
     decl_stream << "using fp8_e8_t = __nv_fp8_e8m0;\n";
     decl_stream << "using fp8_e8x2_t = __nv_fp8x2_e8m0;\n";
     decl_stream << "using fp8_e8x4_t = __nv_fp8x4_e8m0;\n";
     decl_stream << "struct fp8_e8x8_t {\n fp8_e8_t data[8]; \n};\n";
     decl_stream << "struct fp8_e8x16_t {\n fp8_e8_t data[16]; \n};\n";
+    decl_stream << "#endif\n";
     decl_stream << "#endif\n\n";
   }
 
@@ -690,6 +696,15 @@ void CodeGenCUDA::PrintVecElemLoad(const std::string& vec, DataType t, int i,
   } else if (t.is_float4_e2m1fn()) {
     os << "([](__nv_fp4_storage_t v) { __nv_fp4_e2m1 t; t.__x = v; return t; })((" << vec
        << ".__x >> " << i * 4 << ") & 0xF)";
+  } else if (t.bits() == 8 && t.is_float8()) {
+    // fp8 vectors (fp8x2/fp8x4) are packed in a single storage field __x. Each
+    // lane is a byte, extracted via (__x >> i*8) & 0xff.
+    std::string elt_type = (t.code() == DataType::kFloat8_e4m3fn || t.code() == DataType::kFloat8_e4m3 ||
+                            t.code() == DataType::kFloat8_e4m3fnuz || t.code() == DataType::kFloat8_e4m3b11fnuz)
+                               ? "__nv_fp8_e4m3"
+                               : "__nv_fp8_e5m2";
+    os << "([](__nv_fp8_storage_t v) { " << elt_type << " t; t.__x = v; return t; })((" << vec
+       << ".__x >> " << i * 8 << ") & 0xFF)";
   } else {
     os << vec << "." << access[i];
   }
@@ -745,6 +760,11 @@ void CodeGenCUDA::PrintVecElemStore(const std::string& vec, DataType t, int i,
     TVM_FFI_ICHECK(!type_name.empty());
     stream << "((" << type_name << "2*)(&(" << vec << "." << access[i / 2] << ")))->"
            << access[i % 2] << " = " << value << ";\n";
+  } else if (t.bits() == 8 && t.is_float8()) {
+    // fp8x2/fp8x4 store: pack the byte into the right slot of __x.
+    stream << vec << ".__x = (" << vec << ".__x & ~(0xFFu << " << i * 8 << ")) | "
+           << "((static_cast<uint32_t>(static_cast<__nv_fp8_storage_t>((" << value
+           << ").__x)) & 0xFFu) << " << i * 8 << ");\n";
   } else {
     stream << vec << "." << access[i] << " = " << value << ";\n";
   }
@@ -826,30 +846,43 @@ void CodeGenCUDA::VisitExpr_(const CastNode* op, std::ostream& os) {
   // Emit simple C-style type conversion.
   if (from_ty.is_scalar()) return CodeGenC::VisitExpr_(op, os);
 
-  if (target_ty.code() == DataType::kFloat8_e3m4 || target_ty.code() == DataType::kFloat8_e4m3 ||
+  bool target_is_fp8_or_fp4 =
+      target_ty.code() == DataType::kFloat8_e3m4 || target_ty.code() == DataType::kFloat8_e4m3 ||
       target_ty.code() == DataType::kFloat8_e4m3b11fnuz ||
       target_ty.code() == DataType::kFloat8_e4m3fn ||
       target_ty.code() == DataType::kFloat8_e4m3fnuz ||
       target_ty.code() == DataType::kFloat8_e5m2 ||
       target_ty.code() == DataType::kFloat8_e5m2fnuz ||
       target_ty.code() == DataType::kFloat8_e8m0fnu ||
-      target_ty.code() == DataType::kFloat4_e2m1fn ||
-
+      target_ty.code() == DataType::kFloat4_e2m1fn;
+  bool from_is_fp8_or_fp4 =
       from_ty.code() == DataType::kFloat8_e3m4 || from_ty.code() == DataType::kFloat8_e4m3 ||
       from_ty.code() == DataType::kFloat8_e4m3b11fnuz ||
       from_ty.code() == DataType::kFloat8_e4m3fn || from_ty.code() == DataType::kFloat8_e4m3fnuz ||
       from_ty.code() == DataType::kFloat8_e5m2 || from_ty.code() == DataType::kFloat8_e5m2fnuz ||
-      from_ty.code() == DataType::kFloat8_e8m0fnu || from_ty.code() == DataType::kFloat4_e2m1fn) {
-    std::ostringstream val;
-    if (target_ty.code() == DataType::kBFloat && target_ty.lanes() == 2) {
-      val << "cast_to_nv_bfloat162(" << PrintExpr(op->value) << ")";
-    } else {
-      val << "(";
-      PrintType(target_ty, val);
-      val << ")(" << PrintExpr(op->value) << ")";
+      from_ty.code() == DataType::kFloat8_e8m0fnu || from_ty.code() == DataType::kFloat4_e2m1fn;
+  if (target_is_fp8_or_fp4 || from_is_fp8_or_fp4) {
+    // Direct C-style cast works for the cases where CUDA provides a
+    // constructor: scalar fp8<->{fp16,bf16,fp32}, and the fp8x4<->half4
+    // path mediated by half4_bfloat164 in cuda_half_t.h. For other vector
+    // casts (notably fp8x4 -> float4 which has no native constructor), fall
+    // through to the per-element loop below.
+    bool can_direct = target_ty.lanes() == 1 ||
+                      target_ty.is_float16() || target_ty.is_bfloat16() ||
+                      from_ty.is_float16() || from_ty.is_bfloat16();
+    if (can_direct) {
+      std::ostringstream val;
+      if (target_ty.code() == DataType::kBFloat && target_ty.lanes() == 2) {
+        val << "cast_to_nv_bfloat162(" << PrintExpr(op->value) << ")";
+      } else {
+        val << "(";
+        PrintType(target_ty, val);
+        val << ")(" << PrintExpr(op->value) << ")";
+      }
+      os << val.str();
+      return;
     }
-    os << val.str();
-    return;
+    // else: fall through to per-element vector cast loop below.
   }
 
   // We could emit make_float4 like calls, but the emitted code looks

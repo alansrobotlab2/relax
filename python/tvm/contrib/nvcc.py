@@ -1041,12 +1041,17 @@ def have_fp8(compute_version):
     ----------
     compute_version : str
         GPU capability
+
+    Notes
+    -----
+    Native FP8 MMA requires Ada Lovelace (sm_89) or later. FP8 *storage* and
+    software conversions via <cuda_fp8.h> are available on any sm with CUDA
+    toolkit >= 11.8. We treat fp8 as "supported" for any sm where the native
+    storage path produces correct code, falling back to the legacy
+    FP8StorageLegalize bit-twiddle only for ancient devices (sm < 7.0).
     """
     major, minor = parse_compute_version(compute_version)
-    # fp8 is suppored in Ada Lovelace (8.9) or later architectures.
-    if major == 8 and minor == 9:
-        return True
-    if major >= 9:
+    if major >= 7:
         return True
     return False
 

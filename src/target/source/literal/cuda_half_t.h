@@ -458,6 +458,7 @@ struct __align__(8) half4_bfloat164 {
         (static_cast<__uint32_t>(lo_part.__x) | (static_cast<__uint32_t>(hi_part.__x) << 16));
     return result;
   }
+#if (__CUDACC_VER_MAJOR__ > 12) || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 7)
   __host__ __device__ explicit half4_bfloat164(const __nv_fp8x4_e8m0& fp8x4) {
       __nv_fp8x2_e8m0 lo_part, hi_part;
       lo_part.__x = static_cast<__nv_fp8x2_storage_t>(fp8x4.__x & 0xFFFF);
@@ -478,6 +479,7 @@ struct __align__(8) half4_bfloat164 {
         (static_cast<__uint32_t>(lo_part.__x) | (static_cast<__uint32_t>(hi_part.__x) << 16));
     return result;
   }
+#endif
   )";
     }
     if (enable_fp4) {
@@ -551,6 +553,7 @@ __host__ __device__ nv_bfloat162 cast_to_nv_bfloat162(const __nv_fp8x2_e5m2& fp8
     nv_bfloat16 y = nv_bfloat16(elem1);
     return nv_bfloat162(x, y);
 }
+#if (__CUDACC_VER_MAJOR__ > 12) || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 7)
 __host__ __device__ nv_bfloat162 cast_to_nv_bfloat162(const __nv_fp8x2_e8m0& fp8x2) {
     __nv_fp8_e8m0 elem0, elem1;
     elem0.__x = static_cast<__nv_fp8_storage_t>(fp8x2.__x & 0xFF);
@@ -559,6 +562,7 @@ __host__ __device__ nv_bfloat162 cast_to_nv_bfloat162(const __nv_fp8x2_e8m0& fp8
     nv_bfloat16 y = nv_bfloat16(elem1);
     return nv_bfloat162(x, y);
 }
+#endif
 )";
     }
   }
@@ -584,6 +588,7 @@ __device__ __nv_fp8x4_e4m3 make___nv_fp8x4_e4m3(__nv_fp8_e4m3 a, __nv_fp8_e4m3 b
     result.__x = (a.__x) | (b.__x << 8) | (c.__x << 16) | (d.__x << 24);
     return result;
 }
+#if (__CUDACC_VER_MAJOR__ > 12) || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 7)
 __device__ __nv_fp8x2_e8m0 make___nv_fp8x2_e8m0(__nv_fp8_e8m0 x, __nv_fp8_e8m0 y) {
     __nv_fp8x2_e8m0 result;
     result.__x = (x.__x) | (y.__x << 8);
@@ -594,6 +599,7 @@ __device__ __nv_fp8x4_e8m0 make___nv_fp8x4_e8m0(__nv_fp8_e8m0 a, __nv_fp8_e8m0 b
     result.__x = (a.__x) | (b.__x << 8) | (c.__x << 16) | (d.__x << 24);
     return result;
 }
+#endif
 )";
   }
   if (enable_fp4) {

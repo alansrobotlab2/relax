@@ -540,6 +540,7 @@ class TIRPagedKVCache(PagedKVCache):  # pylint: disable=too-few-public-methods
         dtype: str,
         target: Target,
         name: str = "paged_kv_cache",
+        dtype_kv: str | None = None,
     ) -> None:
         """Create a paged KV cache object with TIR kernels.
 
@@ -588,6 +589,17 @@ class TIRPagedKVCache(PagedKVCache):  # pylint: disable=too-few-public-methods
             The target to build the model to.
         """
         rope_scaling = _prepare_yarn_rope_scaling(rope_scaling, rope_theta)
+        # dtype_kv defaults to dtype (Q dtype). Phase 5: when dtype_kv differs
+        # from dtype, the page buffer is stored in dtype_kv (e.g. float8_e4m3fn)
+        # and the K/V kernels insert quant on write / dequant on read. No
+        # dynamic per-(layer, head) scale yet — relies on activations being
+        # within the dtype_kv representable range.
+        dtype_kv = dtype_kv or dtype
+        if dtype_kv != dtype:
+            # MLA path is not yet covered; reject mismatched dtype on MLA models.
+            attn_kind_check = attn_kind[0] if isinstance(attn_kind, list) else attn_kind
+            if attn_kind_check == "mla":
+                raise NotImplementedError("fp8 KV cache + MLA not implemented")
         attn_kind_single = attn_kind[0] if isinstance(attn_kind, list) else attn_kind
         if attn_kind_single == "mha_sliding":
             attn_kind_single = "mha"
@@ -618,7 +630,7 @@ class TIRPagedKVCache(PagedKVCache):  # pylint: disable=too-few-public-methods
             rx.PrimValue(rope_theta),
             rope_ext_factors,
             rx.op.zeros((), dtype),
-            bb.add_func(_kv_cache_transpose_append(num_key_value_heads, qk_head_dim, dtype), "kv_cache_transpose_append"),
+            bb.add_func(_kv_cache_transpose_append(num_key_value_heads, qk_head_dim, dtype, dtype_kv=dtype_kv), "kv_cache_transpose_append"),
             bb.add_func(_kv_cache_transpose_append_mla(qk_head_dim, dtype), "kv_cache_transpose_append_mla"),
         ]
 
@@ -648,11 +660,11 @@ class TIRPagedKVCache(PagedKVCache):  # pylint: disable=too-few-public-methods
             args.append(rx.Tuple([rx.StringImm("tirx"), bb.add_func(_attention_prefill_ragged(num_key_value_heads if attn_kind_single == "mha" else num_attention_heads, num_attention_heads, ragged_qk_head_dim, ragged_v_head_dim, dtype, rope_scaling, target), "tir_attention_prefill_ragged")]))
             mha_functions = (
                 [
-                    rx.Tuple([rx.StringImm("tirx"), bb.add_func(_attention_prefill(num_key_value_heads, num_attention_heads, qk_head_dim, dtype, False, rope_scaling, target), "tir_attention_prefill")]),
-                    rx.Tuple([rx.StringImm("tirx"), bb.add_func(_attention_decode(num_key_value_heads, num_attention_heads, qk_head_dim, dtype, False, rope_scaling, target), "tir_attention_decode")]),
-                    rx.Tuple([rx.StringImm("tirx"), bb.add_func(_attention_prefill(num_key_value_heads, num_attention_heads, qk_head_dim, dtype, True, rope_scaling, target), "tir_attention_prefill_sliding_window")]),
-                    rx.Tuple([rx.StringImm("tirx"), bb.add_func(_attention_decode(num_key_value_heads, num_attention_heads, qk_head_dim, dtype, True, rope_scaling, target), "tir_attention_decode_sliding_window")]),
-                    rx.Tuple([rx.StringImm("tirx"), bb.add_func(tree_attn_with_paged_kv_cache(num_key_value_heads, num_attention_heads, qk_head_dim, dtype, rope_scaling, target), "tir_attention_prefill_with_tree_mask_with_paged_kv_cache")]),
+                    rx.Tuple([rx.StringImm("tirx"), bb.add_func(_attention_prefill(num_key_value_heads, num_attention_heads, qk_head_dim, dtype, False, rope_scaling, target, dtype_kv=dtype_kv), "tir_attention_prefill")]),
+                    rx.Tuple([rx.StringImm("tirx"), bb.add_func(_attention_decode(num_key_value_heads, num_attention_heads, qk_head_dim, dtype, False, rope_scaling, target, dtype_kv=dtype_kv), "tir_attention_decode")]),
+                    rx.Tuple([rx.StringImm("tirx"), bb.add_func(_attention_prefill(num_key_value_heads, num_attention_heads, qk_head_dim, dtype, True, rope_scaling, target, dtype_kv=dtype_kv), "tir_attention_prefill_sliding_window")]),
+                    rx.Tuple([rx.StringImm("tirx"), bb.add_func(_attention_decode(num_key_value_heads, num_attention_heads, qk_head_dim, dtype, True, rope_scaling, target, dtype_kv=dtype_kv), "tir_attention_decode_sliding_window")]),
+                    rx.Tuple([rx.StringImm("tirx"), bb.add_func(tree_attn_with_paged_kv_cache(num_key_value_heads, num_attention_heads, qk_head_dim, dtype, rope_scaling, target, dtype_kv=dtype_kv), "tir_attention_prefill_with_tree_mask_with_paged_kv_cache")]),
                     rx.Tuple([rx.StringImm("tirx"), bb.add_func(tree_attn(num_key_value_heads, num_attention_heads, qk_head_dim, dtype, rope_scaling, target), "tir_attention_prefill_with_tree_mask")]),
                 ]
                 if attn_kind_single == "mha"
@@ -670,11 +682,17 @@ class TIRPagedKVCache(PagedKVCache):  # pylint: disable=too-few-public-methods
                 [
                     rx.Tuple(attn_merge_functions),
                     bb.add_func(llama_rope_with_position_map(rope_theta, rope_scale, qk_head_dim, num_attention_heads, num_key_value_heads, dtype, rope_scaling, rotary_dim), "tir_split_rotary"),
-                    bb.add_func(_copy_single_page(num_key_value_heads, page_size, qk_head_dim, dtype, target) if attn_kind_single == "mha" else _copy_single_page_mla(page_size, qk_head_dim, dtype, target), "kv_cache_copy_single_page"),
-                    bb.add_func(_kv_cache_debug_get_kv(num_hidden_layers, num_key_value_heads, qk_head_dim, dtype), "kv_cache_debug_get_kv"),
-                    bb.add_func(_compact_kv_copy(num_key_value_heads, qk_head_dim, dtype, target), "kv_cache_compact_kv_copy"),
+                    bb.add_func(_copy_single_page(num_key_value_heads, page_size, qk_head_dim, dtype, target, dtype_kv=dtype_kv) if attn_kind_single == "mha" else _copy_single_page_mla(page_size, qk_head_dim, dtype, target), "kv_cache_copy_single_page"),
+                    bb.add_func(_kv_cache_debug_get_kv(num_hidden_layers, num_key_value_heads, qk_head_dim, dtype, dtype_kv=dtype_kv), "kv_cache_debug_get_kv"),
+                    bb.add_func(_compact_kv_copy(num_key_value_heads, qk_head_dim, dtype, target, dtype_kv=dtype_kv), "kv_cache_compact_kv_copy"),
                 ]
             )
+
+        # Phase 5: append a string carrying the page (KV) dtype name. The C++
+        # runtime uses this for the page buffer while keeping the original
+        # `init` (dtype) for temp Q/K/V/output buffers. When dtype_kv == dtype
+        # this is informational only.
+        args.append(rx.StringImm(str(dtype_kv)))
 
         super().__init__(
             _expr=rx.call_pure_packed(

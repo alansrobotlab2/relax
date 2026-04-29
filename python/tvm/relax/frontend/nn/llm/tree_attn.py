@@ -798,8 +798,10 @@ def tree_attn_with_paged_kv_cache_cpu(h_kv, h_q, d, dtype, rope_scaling: dict[st
 
 
 def tree_attn_with_paged_kv_cache(
-    h_kv, h_q, d, dtype, rope_scaling: dict[str, Any], target: Target
+    h_kv, h_q, d, dtype, rope_scaling: dict[str, Any], target: Target, dtype_kv=None,
 ):
+    if dtype_kv is None:
+        dtype_kv = dtype
     """Generate tree attention kernel for batched tree attention with paged key-value cache.
 
     Parameters
@@ -890,7 +892,7 @@ def tree_attn_with_paged_kv_cache(
         q_indptr = T.match_buffer(
             var_q_indptr, (batch_size + 1,), "int32", elem_offset=q_indptr_elem_offset
         )
-        pages = T.match_buffer(var_pages, (max_num_pages, 2, h_kv, 16, d), dtype)
+        pages = T.match_buffer(var_pages, (max_num_pages, 2, h_kv, 16, d), dtype_kv)
         page_indptr = T.match_buffer(
             var_page_indptr, (batch_size + 1,), "int32", elem_offset=page_indptr_elem_offset
         )
@@ -1037,9 +1039,9 @@ def tree_attn_with_paged_kv_cache(
                                                     seq_offset: T.int32(is_size_var=True) = _get_seq_offset(cur_L, b_idx, length_info, sliding_window)  # type: ignore
                                                     page_no: T.int32(is_size_var=True) = page_values[cur_page_indptr_begin + T.floordiv(seq_offset, 16)]  # type: ignore
                                                     page_offset: T.int32(is_size_var=True) = T.floormod(seq_offset, 16)  # type: ignore
-                                                    K_smem[i, j] = pages[
+                                                    K_smem[i, j] = T.cast(pages[
                                                         page_no, 0, by, page_offset, j
-                                                    ]
+                                                    ], dtype)
                                                 else:
                                                     K_smem[i, j] = 0.0
 
@@ -1054,9 +1056,9 @@ def tree_attn_with_paged_kv_cache(
                                                     seq_offset: T.int32(is_size_var=True) = _get_seq_offset(cur_L, b_idx, length_info, sliding_window)  # type: ignore
                                                     page_no: T.int32(is_size_var=True) = page_values[cur_page_indptr_begin + T.floordiv(seq_offset, 16)]  # type: ignore
                                                     page_offset: T.int32(is_size_var=True) = T.floormod(seq_offset, 16)  # type: ignore
-                                                    V_smem[i, j] = pages[
+                                                    V_smem[i, j] = T.cast(pages[
                                                         page_no, 1, by, page_offset, j
-                                                    ]
+                                                    ], dtype)
                                                 else:
                                                     V_smem[i, j] = 0.0
                                         T.tvm_storage_sync("shared")
