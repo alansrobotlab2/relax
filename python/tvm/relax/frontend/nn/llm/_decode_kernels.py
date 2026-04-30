@@ -189,8 +189,12 @@ def _attention_decode(num_kv_heads, num_qo_heads, head_dim, qkv_dtype, sliding_w
     if dtype_kv is None:
         dtype_kv = qkv_dtype
     use_int8_kv = (dtype_kv == "int8")
-    pages_dtype = "int8" if use_int8_kv else dtype_kv
-    page_dtype_bytes = 1 if (use_int8_kv or "float8" in dtype_kv) else qkv_dtype_bytes
+    use_mxfp4_kv = (dtype_kv == "mxfp4")
+    pages_dtype = "int8" if (use_int8_kv or use_mxfp4_kv) else dtype_kv
+    page_dtype_bytes = 1 if (use_int8_kv or use_mxfp4_kv or "float8" in dtype_kv) else qkv_dtype_bytes
+    # mxfp4: pages are int8 packed-u4 (last dim halved); scales are fp32 with per-block (32-elem) granularity.
+    pages_last_d = D // 2 if use_mxfp4_kv else D
+    nb_mxfp4 = D // 32  # _MXFP4_BLOCK
 
     THREAD_LIMIT = 512
     TILE_SIZE_PER_BDX = 2
@@ -253,8 +257,8 @@ def _attention_decode(num_kv_heads, num_qo_heads, head_dim, qkv_dtype, sliding_w
         length_info_elem_offset = T.int32(is_size_var=True)
 
         Q = T.match_buffer(Q_handle, (B, H_qo, D), qkv_dtype)
-        pages = T.match_buffer(pages_handle, (max_num_pages, 2, H_kv, page_size, D), pages_dtype, elem_offset=pages_elem_offset)
-        scales = T.match_buffer(scales_handle, (max_num_pages, 2, H_kv, page_size), "float32", elem_offset=scales_elem_offset)
+        pages = T.match_buffer(pages_handle, (max_num_pages, 2, H_kv, page_size, pages_last_d), pages_dtype, elem_offset=pages_elem_offset)
+        scales = T.match_buffer(scales_handle, ((max_num_pages, 2, H_kv, page_size, nb_mxfp4) if use_mxfp4_kv else (max_num_pages, 2, H_kv, page_size)), "float32", elem_offset=scales_elem_offset)
         page_table_indptr = T.match_buffer(page_table_indptr_handle, (B + 1,), "int32", elem_offset=page_indptr_elem_offset)
         page_table_values = T.match_buffer(page_table_values_handle, (nnz_pages,), "int32", elem_offset=page_values_elem_offset)
         k_rope_pos_offset = T.match_buffer(k_rope_pos_offset_handle, (B,), "int32", elem_offset=k_rope_pos_offset_elem_offset)
@@ -338,6 +342,46 @@ def _attention_decode(num_kv_heads, num_qo_heads, head_dim, qkv_dtype, sliding_w
                                                     for vec in T.vectorized(VEC_SIZE):
                                                         K_smem[tile_start_s + j, tx * VEC_SIZE + vec] = T.cast(pages[page_no, 0, by, page_offset, tx * VEC_SIZE + vec], qkv_dtype) * T.cast(scales[page_no, 0, by, page_offset], qkv_dtype)
                                                         V_smem[tile_start_s + j, tx * VEC_SIZE + vec] = T.cast(pages[page_no, 1, by, page_offset, tx * VEC_SIZE + vec], qkv_dtype) * T.cast(scales[page_no, 1, by, page_offset], qkv_dtype)
+                                                elif use_mxfp4_kv:
+                                                    # mxfp4 dequant: extract nibble from packed-u4 byte, LUT to fp32 magnitude,
+                                                    # apply sign, multiply by per-block fp32 scale, cast to qkv_dtype.
+                                                    # VEC_SIZE=4 always lies within a single 32-elem block on Qwen3.x (D=256).
+                                                    # First serial loop: build dequant values into a local register buffer
+                                                    # (vectorized loops can't introduce typed let-bindings, but serial can).
+                                                    # Second vectorized loop: coalesced write to smem.
+                                                    K_dequant_local = T.sblock_alloc_buffer((VEC_SIZE,), qkv_dtype, scope="local")
+                                                    V_dequant_local = T.sblock_alloc_buffer((VEC_SIZE,), qkv_dtype, scope="local")
+                                                    for vec in T.serial(VEC_SIZE):
+                                                        elem_k: T.int32 = tx * VEC_SIZE + vec
+                                                        byte_k_idx: T.int32 = elem_k // 2
+                                                        block_k_idx: T.int32 = elem_k // 32
+                                                        byte_k: T.int32 = T.cast(pages[page_no, 0, by, page_offset, byte_k_idx], "int32") & 0xFF
+                                                        nib_k: T.int32 = T.if_then_else(elem_k % 2 == 0, byte_k & 0xF, (byte_k >> 4) & 0xF)
+                                                        mag_k_idx: T.int32 = nib_k & 0x7
+                                                        mag_k: T.float32 = T.if_then_else(mag_k_idx == 0, T.float32(0.0),
+                                                                          T.if_then_else(mag_k_idx == 1, T.float32(0.5),
+                                                                          T.if_then_else(mag_k_idx == 2, T.float32(1.0),
+                                                                          T.if_then_else(mag_k_idx == 3, T.float32(1.5),
+                                                                          T.if_then_else(mag_k_idx == 4, T.float32(2.0),
+                                                                          T.if_then_else(mag_k_idx == 5, T.float32(3.0),
+                                                                          T.if_then_else(mag_k_idx == 6, T.float32(4.0),
+                                                                                                          T.float32(6.0))))))))
+                                                        K_dequant_local[vec] = T.cast(T.if_then_else((nib_k >> 3) & 1 == 1, -mag_k, mag_k) * scales[page_no, 0, by, page_offset, block_k_idx], qkv_dtype)
+                                                        byte_v: T.int32 = T.cast(pages[page_no, 1, by, page_offset, byte_k_idx], "int32") & 0xFF
+                                                        nib_v: T.int32 = T.if_then_else(elem_k % 2 == 0, byte_v & 0xF, (byte_v >> 4) & 0xF)
+                                                        mag_v_idx: T.int32 = nib_v & 0x7
+                                                        mag_v: T.float32 = T.if_then_else(mag_v_idx == 0, T.float32(0.0),
+                                                                          T.if_then_else(mag_v_idx == 1, T.float32(0.5),
+                                                                          T.if_then_else(mag_v_idx == 2, T.float32(1.0),
+                                                                          T.if_then_else(mag_v_idx == 3, T.float32(1.5),
+                                                                          T.if_then_else(mag_v_idx == 4, T.float32(2.0),
+                                                                          T.if_then_else(mag_v_idx == 5, T.float32(3.0),
+                                                                          T.if_then_else(mag_v_idx == 6, T.float32(4.0),
+                                                                                                          T.float32(6.0))))))))
+                                                        V_dequant_local[vec] = T.cast(T.if_then_else((nib_v >> 3) & 1 == 1, -mag_v, mag_v) * scales[page_no, 1, by, page_offset, block_k_idx], qkv_dtype)
+                                                    for vec in T.vectorized(VEC_SIZE):
+                                                        K_smem[tile_start_s + j, tx * VEC_SIZE + vec] = K_dequant_local[vec]
+                                                        V_smem[tile_start_s + j, tx * VEC_SIZE + vec] = V_dequant_local[vec]
                                                 else:
                                                     for vec in T.vectorized(VEC_SIZE):
                                                         K_smem[tile_start_s + j, tx * VEC_SIZE + vec] = T.if_then_else(

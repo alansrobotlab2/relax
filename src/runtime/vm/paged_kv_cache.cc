@@ -115,6 +115,10 @@ class PagedAttentionKVCacheObj : public AttentionKVCacheObj {
 
   /*! \brief The KV cache dtype. */
   const DataType kv_dtype_;
+  /*! \brief Phase 7: when true, pages are int8 packed-u4 (last dim head_dim/2)
+   *  with per-block-32 fp32 scales (5D scales tensor, last dim head_dim/32).
+   */
+  const bool is_mxfp4_kv_;
   /*! \brief We fix int32 to be the index dtype of auxiliary data. */
   const DLDataType dtype_aux_ = DLDataType(DataType::Int(32, 1));
 
@@ -296,7 +300,7 @@ class PagedAttentionKVCacheObj : public AttentionKVCacheObj {
       int64_t num_total_pages, int64_t prefill_chunk_size, bool support_sliding_window,
       RoPEMode rope_mode, double rotary_scale, double rotary_theta,
       ffi::Optional<Tensor> rope_ext_factors, bool enable_kv_transfer, DLDataType dtype,
-      DLDataType dtype_kv,
+      DLDataType dtype_kv, bool is_mxfp4_kv,
       Device device, ffi::Optional<ffi::Function> f_transpose_append_mha,
       ffi::Optional<ffi::Function> f_transpose_append_mla, ffi::Function f_compact_copy,
       std::unique_ptr<RaggedPrefillFunc> f_attention_prefill_ragged,
@@ -331,6 +335,7 @@ class PagedAttentionKVCacheObj : public AttentionKVCacheObj {
         rotary_theta_(rotary_theta),
         rope_ext_factors_(std::move(rope_ext_factors)),
         kv_dtype_(DataType(dtype)),
+        is_mxfp4_kv_(is_mxfp4_kv),
         f_transpose_append_mha_(std::move(f_transpose_append_mha)),
         f_transpose_append_mla_(std::move(f_transpose_append_mla)),
         f_compact_copy_(std::move(f_compact_copy)),
@@ -396,15 +401,32 @@ class PagedAttentionKVCacheObj : public AttentionKVCacheObj {
     } else {
       for (int i = 0; i < num_layers; ++i) {
         AttnKind layer_kind = attn_kinds_[layer_id_begin_offset_ + i];
-        ffi::Shape kv_cache_shape = GetKVCacheShape(
-            layer_kind, num_total_pages, reserved_num_seqs, num_kv_heads, page_size, qk_head_dim,
-            v_head_dim);
-        pages_.push_back(Tensor::Empty(kv_cache_shape, dtype_kv, device));
-        if (layer_kind == AttnKind::kMHA || layer_kind == AttnKind::kMHASliding) {
+        if (is_mxfp4_kv_ &&
+            (layer_kind == AttnKind::kMHA || layer_kind == AttnKind::kMHASliding)) {
+          // Phase 7 mxfp4: pages are int8 packed-u4 (last dim halved); per-block fp32 scales (5D).
+          TVM_FFI_ICHECK_EQ(qk_head_dim % 32, 0)
+              << "mxfp4 KV requires qk_head_dim % 32 == 0, got " << qk_head_dim;
+          TVM_FFI_ICHECK_EQ(qk_head_dim % 2, 0)
+              << "mxfp4 KV requires qk_head_dim even (nibble pack), got " << qk_head_dim;
+          int64_t packed_d = qk_head_dim / 2;
+          int64_t nb = qk_head_dim / 32;
+          // mxfp4 page tensor is int8 (packed-u4) regardless of qkv dtype.
+          pages_.push_back(Tensor::Empty(
+              {num_total_pages, 2, num_kv_heads, page_size, packed_d},
+              DataType::Int(8), device));
           scales_.push_back(Tensor::Empty(
-              {num_total_pages, 2, num_kv_heads, page_size}, scales_dtype, device));
+              {num_total_pages, 2, num_kv_heads, page_size, nb}, scales_dtype, device));
         } else {
-          scales_.push_back(Tensor::Empty({1}, scales_dtype, device));
+          ffi::Shape kv_cache_shape = GetKVCacheShape(
+              layer_kind, num_total_pages, reserved_num_seqs, num_kv_heads, page_size, qk_head_dim,
+              v_head_dim);
+          pages_.push_back(Tensor::Empty(kv_cache_shape, dtype_kv, device));
+          if (layer_kind == AttnKind::kMHA || layer_kind == AttnKind::kMHASliding) {
+            scales_.push_back(Tensor::Empty(
+                {num_total_pages, 2, num_kv_heads, page_size}, scales_dtype, device));
+          } else {
+            scales_.push_back(Tensor::Empty({1}, scales_dtype, device));
+          }
         }
       }
     }
@@ -2573,12 +2595,24 @@ TVM_FFI_STATIC_INIT_BLOCK() {
         // Some `ffi::Function()` here are placeholders that will be filled.
         // Phase 5: 30th arg (when present) is a DataType carrying the page
         // (KV) dtype. Older payloads default to dtype == dtype_kv.
+        // Phase 7: support "mxfp4" sentinel string — pages stored as int8 packed-u4
+        // (last dim head_dim/2), per-block-32 fp32 scales (5D scales tensor).
         DLDataType page_dtype = init->dtype;
-        // Phase 5: if the LAST arg is a String, treat it as the KV dtype name.
+        bool is_mxfp4_kv = false;
         if (args.size() >= 29) {
           if (auto opt_dtype_kv = args[args.size() - 1].as<ffi::String>()) {
-            DataType dtype_kv_obj(ffi::StringToDLDataType(opt_dtype_kv.value()));
-            page_dtype = dtype_kv_obj;
+            const std::string& dtype_kv_str = opt_dtype_kv.value();
+            if (dtype_kv_str == "mxfp4") {
+              // Phase 7: MHA layers store packed-u4 in int8; non-MHA layers
+              // (LinearAttn/GDN) keep init->dtype. The constructor branches
+              // per-layer on is_mxfp4_kv_; page_dtype here is the *non-MHA*
+              // dtype (= init->dtype). Don't remap globally to int8 — that
+              // breaks GDN state alloc.
+              is_mxfp4_kv = true;
+            } else {
+              DataType dtype_kv_obj(ffi::StringToDLDataType(dtype_kv_str));
+              page_dtype = dtype_kv_obj;
+            }
           }
         }
         ObjectPtr<PagedAttentionKVCacheObj> n = ffi::make_object<PagedAttentionKVCacheObj>(
@@ -2586,7 +2620,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
             num_kv_heads, qk_head_dim, v_head_dim, attn_kinds_vec, reserved_num_seqs,
             num_total_pages, prefill_chunk_size, support_sliding_window, RoPEMode(rope_mode),
             rotary_scale, rotary_theta, std::move(rope_ext_factors), enable_kv_transfer,  //
-            init->dtype, page_dtype, init->device,                                        //
+            init->dtype, page_dtype, is_mxfp4_kv, init->device,                           //
             std::move(f_transpose_append_mha), std::move(f_transpose_append_mla),
             std::move(f_compact_copy), std::move(f_attention_prefill_ragged),
             std::move(f_attention_prefill), std::move(f_attention_decode),

@@ -34,6 +34,28 @@ from tvm import tirx
 from tvm.script import tirx as T
 from tvm.target import Target
 
+
+def _mxfp4_dequant_expr(pages, page_no, kv_idx, by, page_offset, j_elem, scales, dtype):
+    """Build a single TIR expression that dequants one mxfp4 element to ``dtype``.
+
+    Pages are int8 packed-u4 (last dim head_dim/2); scales are fp32 per-block-32.
+    The whole chain is composed inline so the TIR parser sees one expression
+    (no intermediate Python ``name = T.expr(...)`` assignments that would
+    be misread as undefined free vars).
+    """
+    byte_e = T.cast(pages[page_no, kv_idx, by, page_offset, j_elem // 2], "int32") & 0xFF
+    nib = T.if_then_else(j_elem % 2 == 0, byte_e & 0xF, (byte_e >> 4) & 0xF)
+    mag_idx = nib & 0x7
+    mag = T.if_then_else(mag_idx == 0, T.float32(0.0),
+          T.if_then_else(mag_idx == 1, T.float32(0.5),
+          T.if_then_else(mag_idx == 2, T.float32(1.0),
+          T.if_then_else(mag_idx == 3, T.float32(1.5),
+          T.if_then_else(mag_idx == 4, T.float32(2.0),
+          T.if_then_else(mag_idx == 5, T.float32(3.0),
+          T.if_then_else(mag_idx == 6, T.float32(4.0),
+                                        T.float32(6.0))))))))
+    return T.cast(T.if_then_else((nib >> 3) & 1 == 1, -mag, mag) * scales[page_no, kv_idx, by, page_offset, j_elem // 32], dtype)
+
 from ._kernel_common import (
     _alloc_mha_qkvo_buffers,
     _alloc_mla_qkvo_buffers,
@@ -209,7 +231,10 @@ def _attention_prefill(h_kv, h_q, d, dtype, sliding_window: bool, rope_scaling: 
     if dtype_kv is None:
         dtype_kv = dtype
     use_int8_kv = (dtype_kv == "int8")
-    pages_dtype = "int8" if use_int8_kv else dtype_kv
+    use_mxfp4_kv = (dtype_kv == "mxfp4")
+    pages_dtype = "int8" if (use_int8_kv or use_mxfp4_kv) else dtype_kv
+    pages_last_d = d // 2 if use_mxfp4_kv else d
+    nb_mxfp4 = d // 32  # _MXFP4_BLOCK
     NUM_BLKS, LOAD_VEC, group_size, bdx, num_warps, tile_x, tile_y, tile_z = _get_prefill_kernel_config(h_kv, h_q, d, dtype, target)
 
     global_symbol = "batch_prefill_paged_kv"
@@ -254,8 +279,8 @@ def _attention_prefill(h_kv, h_q, d, dtype, sliding_window: bool, rope_scaling: 
 
         q = T.match_buffer(var_q, (total_len, h_q, d), dtype)
         q_indptr = T.match_buffer(var_q_indptr, (batch_size + 1,), "int32", elem_offset=q_indptr_elem_offset)
-        pages = T.match_buffer(var_pages, (max_num_pages, 2, h_kv, page_size, d), pages_dtype, elem_offset=pages_elem_offset)
-        scales = T.match_buffer(var_scales, (max_num_pages, 2, h_kv, page_size), "float32", elem_offset=scales_elem_offset)
+        pages = T.match_buffer(var_pages, (max_num_pages, 2, h_kv, page_size, pages_last_d), pages_dtype, elem_offset=pages_elem_offset)
+        scales = T.match_buffer(var_scales, ((max_num_pages, 2, h_kv, page_size, nb_mxfp4) if use_mxfp4_kv else (max_num_pages, 2, h_kv, page_size)), "float32", elem_offset=scales_elem_offset)
         page_indptr = T.match_buffer(var_page_indptr, (batch_size + 1,), "int32", elem_offset=page_indptr_elem_offset)
         page_values = T.match_buffer(var_page_values, (nnz_pages,), "int32", elem_offset=page_values_elem_offset)
         k_rope_pos_offset = T.match_buffer(var_k_rope_pos_offset, (batch_size,), "int32", elem_offset=k_rope_pos_offset_elem_offset)
@@ -342,6 +367,8 @@ def _attention_prefill(h_kv, h_q, d, dtype, sliding_window: bool, rope_scaling: 
                                                     page_offset: T.int32(is_size_var=True) = T.floormod(seq_offset, page_size)  # type: ignore
                                                     if use_int8_kv:
                                                         K_smem[i, j] = T.cast(pages[page_no, 0, by, page_offset, j], dtype) * T.cast(scales[page_no, 0, by, page_offset], dtype)
+                                                    elif use_mxfp4_kv:
+                                                        K_smem[i, j] = _mxfp4_dequant_expr(pages, page_no, 0, by, page_offset, j, scales, dtype)
                                                     else:
                                                         K_smem[i, j] = T.if_then_else(
                                                             rotary_mode == 1,
@@ -363,6 +390,8 @@ def _attention_prefill(h_kv, h_q, d, dtype, sliding_window: bool, rope_scaling: 
                                                     page_offset: T.int32(is_size_var=True) = T.floormod(seq_offset, page_size)  # type: ignore
                                                     if use_int8_kv:
                                                         V_smem[i, j] = T.cast(pages[page_no, 1, by, page_offset, j], dtype) * T.cast(scales[page_no, 1, by, page_offset], dtype)
+                                                    elif use_mxfp4_kv:
+                                                        V_smem[i, j] = _mxfp4_dequant_expr(pages, page_no, 1, by, page_offset, j, scales, dtype)
                                                     else:
                                                         V_smem[i, j] = T.cast(pages[page_no, 1, by, page_offset, j], dtype)
                                                 else:

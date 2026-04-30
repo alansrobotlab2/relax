@@ -27,6 +27,8 @@ from tvm.runtime import DataType
 from tvm.script import tirx as T
 from tvm.target import Target
 
+from ._prefill_kernels import _mxfp4_dequant_expr
+
 # The helpers below are shared with the main KV-cache kernels. They live in
 # ``_kernel_common`` so that ``kv_cache.py``, this file, and the split kernel
 # modules can all pull from a single source of truth.
@@ -803,7 +805,10 @@ def tree_attn_with_paged_kv_cache(
     if dtype_kv is None:
         dtype_kv = dtype
     use_int8_kv = (dtype_kv == "int8")
-    pages_dtype = "int8" if use_int8_kv else dtype_kv
+    use_mxfp4_kv = (dtype_kv == "mxfp4")
+    pages_dtype = "int8" if (use_int8_kv or use_mxfp4_kv) else dtype_kv
+    pages_last_d = d // 2 if use_mxfp4_kv else d
+    nb_mxfp4 = d // 32
     """Generate tree attention kernel for batched tree attention with paged key-value cache.
 
     Parameters
@@ -895,8 +900,8 @@ def tree_attn_with_paged_kv_cache(
         q_indptr = T.match_buffer(
             var_q_indptr, (batch_size + 1,), "int32", elem_offset=q_indptr_elem_offset
         )
-        pages = T.match_buffer(var_pages, (max_num_pages, 2, h_kv, 16, d), pages_dtype)
-        scales = T.match_buffer(var_scales, (max_num_pages, 2, h_kv, 16), "float32")
+        pages = T.match_buffer(var_pages, (max_num_pages, 2, h_kv, 16, pages_last_d), pages_dtype)
+        scales = T.match_buffer(var_scales, ((max_num_pages, 2, h_kv, 16, nb_mxfp4) if use_mxfp4_kv else (max_num_pages, 2, h_kv, 16)), "float32")
         page_indptr = T.match_buffer(
             var_page_indptr, (batch_size + 1,), "int32", elem_offset=page_indptr_elem_offset
         )
@@ -1045,6 +1050,8 @@ def tree_attn_with_paged_kv_cache(
                                                     page_offset: T.int32(is_size_var=True) = T.floormod(seq_offset, 16)  # type: ignore
                                                     if use_int8_kv:
                                                         K_smem[i, j] = T.cast(pages[page_no, 0, by, page_offset, j], dtype) * T.cast(scales[page_no, 0, by, page_offset], dtype)
+                                                    elif use_mxfp4_kv:
+                                                        K_smem[i, j] = _mxfp4_dequant_expr(pages, page_no, 0, by, page_offset, j, scales, dtype)
                                                     else:
                                                         K_smem[i, j] = T.cast(pages[
                                                             page_no, 0, by, page_offset, j
@@ -1065,6 +1072,8 @@ def tree_attn_with_paged_kv_cache(
                                                     page_offset: T.int32(is_size_var=True) = T.floormod(seq_offset, 16)  # type: ignore
                                                     if use_int8_kv:
                                                         V_smem[i, j] = T.cast(pages[page_no, 1, by, page_offset, j], dtype) * T.cast(scales[page_no, 1, by, page_offset], dtype)
+                                                    elif use_mxfp4_kv:
+                                                        V_smem[i, j] = _mxfp4_dequant_expr(pages, page_no, 1, by, page_offset, j, scales, dtype)
                                                     else:
                                                         V_smem[i, j] = T.cast(pages[
                                                             page_no, 1, by, page_offset, j
