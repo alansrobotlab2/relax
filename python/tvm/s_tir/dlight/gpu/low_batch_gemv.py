@@ -178,10 +178,14 @@ def normalize(
         else:
             s_loops.append(loop)
 
-    assert s_loops
-    assert r_loops
+    # Phase 10 (mlc-llm) — vision tower's flatten/conv-collapse blocks land
+    # here as pseudo-GEMVs but yield empty s_loops/r_loops. Return None
+    # instead of asserting so the rule falls through to other dlight schedules.
+    if not s_loops or not r_loops:
+        return None
     dynamic_loops = [iter_to_info[var].loop_rv for var in dynamic_iter_vars]
-    assert len(dynamic_loops) == 1
+    if len(dynamic_loops) != 1:
+        return None
     sch.reorder(*dynamic_loops, *s_loops, *r_loops)
     sch.fuse(*s_loops)
     sch.fuse(*r_loops)

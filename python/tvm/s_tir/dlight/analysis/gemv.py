@@ -148,8 +148,11 @@ def normalize(
         else:
             s_loops.append(loop)
 
-    assert s_loops
-    assert r_loops
+    # Phase 10 (mlc-llm) — vision tower's flatten/conv-collapse blocks land
+    # here as pseudo-GEMVs but yield empty s_loops/r_loops after split. Return
+    # None instead of asserting so the rule falls through to Reduction/Fallback.
+    if not s_loops or not r_loops:
+        return None
     if not c_loops:
         c_loops = [sch.add_unit_loop(block_info.block_rv)]
     if not batch_loops:
