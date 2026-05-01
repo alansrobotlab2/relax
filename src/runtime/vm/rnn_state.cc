@@ -455,6 +455,20 @@ class RNNStateImpObj : public RNNStateObj {
     dirty_aux_data_device_ = true;
   }
 
+  /*!
+   * \brief Return the number of history slots that can still be PopN'd for the given sequence.
+   * Used by the engine's prefix-cache fork path to filter out fork candidates whose
+   * matched-prefix offset would require a rollback exceeding the ring buffer.
+   * Returns 0 if the sequence is unknown (caller treats as infeasible).
+   */
+  int64_t GetAvailableHistory(int64_t seq_id) const {
+    auto it = seq_map_.find(seq_id);
+    if (it == seq_map_.end()) {
+      return 0;
+    }
+    return it->second.available_history_num;
+  }
+
  private:
   /*! \brief Get a new free block and return its index. */
   int32_t GetFreeSlot() {
@@ -601,6 +615,12 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       [](RNNState rnn_state, int64_t seq_id, int64_t append_length) {
         auto* impl = static_cast<RNNStateImpObj*>(rnn_state.operator->());
         impl->RollbackVerifyAppend(seq_id, append_length);
+      });
+  refl::GlobalDef().def(
+      "vm.builtin.rnn_state_get_available_history",
+      [](RNNState rnn_state, int64_t seq_id) -> int64_t {
+        auto* impl = static_cast<RNNStateImpObj*>(rnn_state.operator->());
+        return impl->GetAvailableHistory(seq_id);
       });
 }
 
