@@ -335,6 +335,43 @@ class RNNStateImpObj : public RNNStateObj {
     f_sets_with_history_[state_id](state, seq_slot_ids_view_, history_slot_ids_view_, data);
   }
 
+  /*!
+   * \brief Expose the raw state storage and the device-side slot-index arrays so a fused
+   * kernel can read and write the state slot in place, instead of going through the
+   * `Get` -> compute -> `Set` copy pair.
+   *
+   * Why this and not a zero-copy view of the slot (the `TODO(siyuan)` on `Get`): the slot
+   * byte offset is `(seq_slot_id * max_history_ + history_slot_id) * state_size`, and
+   * `EndForward` advances `history_slot_id` every step whenever `max_history_ > 1`. A
+   * pointer baked into a captured CUDA graph would silently address the wrong slot. Handing
+   * out the whole storage plus the *device* index arrays keeps the addressing dynamic, so a
+   * consumer kernel stays cudagraph-safe under any `max_history_`.
+   *
+   * The two index arrays are only valid between `BeginForward` and `EndForward`, hence the
+   * same synchronization check `Get`/`Set` make.
+   */
+  Tensor GetStorage(int64_t layer_id, int64_t state_id) {
+    TVM_FFI_ICHECK_GE(layer_id, 0);
+    TVM_FFI_ICHECK_LT(layer_id, static_cast<int64_t>(storages_.size()));
+    TVM_FFI_ICHECK_GE(state_id, 0);
+    TVM_FFI_ICHECK_LT(state_id, static_cast<int64_t>(storages_[layer_id].size()));
+    return storages_[layer_id][state_id];
+  }
+
+  Tensor GetSeqSlotIdsView() {
+    TVM_FFI_ICHECK(!dirty_aux_data_device_)
+        << "The auxiliary arrays are not synchronized to device. Please call "
+           "`BeginForward` to synchronize before reading the slot ids.";
+    return seq_slot_ids_view_;
+  }
+
+  Tensor GetHistorySlotIdsView() {
+    TVM_FFI_ICHECK(!dirty_aux_data_device_)
+        << "The auxiliary arrays are not synchronized to device. Please call "
+           "`BeginForward` to synchronize before reading the slot ids.";
+    return history_slot_ids_view_;
+  }
+
   Tensor DebugGet(int64_t layer_id, int64_t state_id, int64_t seq_id) {
     auto it = seq_map_.find(seq_id);
     TVM_FFI_ICHECK(it != seq_map_.end())
@@ -622,6 +659,20 @@ TVM_FFI_STATIC_INIT_BLOCK() {
         auto* impl = static_cast<RNNStateImpObj*>(rnn_state.operator->());
         return impl->GetAvailableHistory(seq_id);
       });
+  // In-place state access for fused recurrence kernels. See RNNStateImpObj::GetStorage.
+  refl::GlobalDef().def("vm.builtin.rnn_state_storage",
+                        [](RNNState rnn_state, int64_t layer_id, int64_t state_id) -> Tensor {
+                          auto* impl = static_cast<RNNStateImpObj*>(rnn_state.operator->());
+                          return impl->GetStorage(layer_id, state_id);
+                        });
+  refl::GlobalDef().def("vm.builtin.rnn_state_seq_slot_ids", [](RNNState rnn_state) -> Tensor {
+    auto* impl = static_cast<RNNStateImpObj*>(rnn_state.operator->());
+    return impl->GetSeqSlotIdsView();
+  });
+  refl::GlobalDef().def("vm.builtin.rnn_state_history_slot_ids", [](RNNState rnn_state) -> Tensor {
+    auto* impl = static_cast<RNNStateImpObj*>(rnn_state.operator->());
+    return impl->GetHistorySlotIdsView();
+  });
 }
 
 }  // namespace vm
