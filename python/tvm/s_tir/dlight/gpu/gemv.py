@@ -17,6 +17,7 @@
 # ruff: noqa: E741, F821
 """A rule for GEMV and DecodeGEMV."""
 
+import os
 from functools import reduce
 
 from tvm import s_tir, tirx
@@ -420,8 +421,22 @@ class GEMV(GPUScheduleRule):
         if sm87_static:
             TS, TR = 32, 16
 
+        # Probe hook (workplan-cuda-13.md §9 item 5). `MLC_GEMV_TSTR="TS,TR,TILE_S"`
+        # overrides the sm_87 tile so the same GEMV shape can be timed under several
+        # schedules. The sm_87 constants above are K-blind — one (TS, TR) is applied
+        # to K=512 and K=4096 alike — so "is the gap shape-driven or schedule-driven"
+        # is not answerable without varying the schedule at a fixed shape. Unset in
+        # production; read here rather than at import so a bench can sweep in-process.
+        _tstr = os.environ.get("MLC_GEMV_TSTR")
+        _tile_s_override = None
+        if _tstr and sm87_static:
+            _parts = [int(x) for x in _tstr.split(",")]
+            TS, TR = _parts[0], _parts[1]
+            if len(_parts) > 2:
+                _tile_s_override = _parts[2]
+
         TILE_S, TILE_R = (
-            2 if sm87_static else 1,
+            _tile_s_override if _tile_s_override is not None else 2 if sm87_static else 1,
             (
                 len_c
                 if len_c > 1
