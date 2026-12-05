@@ -421,6 +421,16 @@ class GEMV(GPUScheduleRule):
         if sm87_static:
             TS, TR = 32, 16
 
+        # Small-N static GEMVs on sm_87. One CTA per 64 rows leaves most of the 16 SMs idle
+        # when N is a few hundred (N=260 -> 5 CTAs, N=256 -> 4); give each CTA fewer rows and
+        # each row more reduce threads instead. Measured (mlc-llm scripts/gemv_tile_bench.py):
+        # q4 8192->260 38.0 -> 11.7 us at (4, 128, 1), fp16 2048->256 9.4 -> 4.3 us at
+        # (8, 32, 1). N >= 1024 was no better under any tile tried, and N < 64 is unmeasured:
+        # both keep the tile above.
+        sm87_small_n = sm87_static and 64 <= len_S <= 320
+        if sm87_small_n:
+            TS, TR = (4, 128) if len_R >= 4096 else (8, 32)
+
         # Probe hook (workplan-cuda-13.md §9 item 5). `MLC_GEMV_TSTR="TS,TR,TILE_S"`
         # overrides the sm_87 tile so the same GEMV shape can be timed under several
         # schedules. The sm_87 constants above are K-blind — one (TS, TR) is applied
@@ -436,7 +446,13 @@ class GEMV(GPUScheduleRule):
                 _tile_s_override = _parts[2]
 
         TILE_S, TILE_R = (
-            _tile_s_override if _tile_s_override is not None else 2 if sm87_static else 1,
+            _tile_s_override
+            if _tile_s_override is not None
+            else 1
+            if sm87_small_n
+            else 2
+            if sm87_static
+            else 1,
             (
                 len_c
                 if len_c > 1
