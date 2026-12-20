@@ -485,7 +485,29 @@ class MatmulTensorization(GPUScheduleRule):
     """
     The schedule rule for float16 tensor core matmul computation.
     func with attr 'dlight.do_not_tensorize' will not be tensorized.
+
+    Parameters
+    ----------
+    i_tile : Tuple[int, int]
+        (warps, 16-row micro tiles per warp) along the rows of a thread block, which
+        therefore covers 16 * i_tile[0] * i_tile[1] rows. The default is 128.
+
+    j_tile : Tuple[int, int]
+        The same along the columns.
+
+    k_factor : int
+        16-wide micro steps per stage of the K loop.
+
+    A thread block has 32 * i_tile[0] * j_tile[0] threads and pads its inputs up to the
+    tile, so a matmul with few rows pays for all 128 under the default: a caller that knows
+    the row count can ask for a smaller tile. The order in which the terms of one output
+    element are accumulated depends on k_factor only.
     """
+
+    def __init__(self, i_tile=(4, 2), j_tile=(4, 2), k_factor=4):
+        self.i_tile = tuple(int(v) for v in i_tile)
+        self.j_tile = tuple(int(v) for v in j_tile)
+        self.k_factor = int(k_factor)
 
     def apply(  # pylint: disable=too-many-locals,missing-docstring
         self,
@@ -523,9 +545,9 @@ class MatmulTensorization(GPUScheduleRule):
         vector_size = 4
 
         i_factors, j_factors, k_factors = (
-            [None, 1, 4, 2],
-            [1, None, 4, 2],
-            [None, 4],
+            [None, 1, *self.i_tile],
+            [1, None, *self.j_tile],
+            [None, self.k_factor],
         )
 
         num_ty = i_factors[2] * j_factors[2]
